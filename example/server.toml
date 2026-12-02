@@ -1,4 +1,4 @@
-# The debug server the cloud runs for debug sessions; obelisknet-local's --debug-port.
+# The debug server the cloud runs for debug sessions; obelisknet-local reads it from here.
 [http_server.debug]
 listening_addr = "127.0.0.1:9092"
 

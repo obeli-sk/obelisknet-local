@@ -13,13 +13,14 @@ env = "BROWSER_URL"
 pattern = "https://example.com"
 methods = ["GET"]
 
-# Only debug sessions use this entry.
+# Only debug sessions use this entry: the host decides the debug server's address.
 [[cloud.integrations.browser.allowed_host]]
-pattern = "http://127.0.0.1:9092"
+url_prefix = "${DEBUG_BASE_URL}/"
 methods = ["GET"]
 
 [public_env]
 BROWSER_URL = {}
+DEBUG_BASE_URL = { type = "internal", source = "http-server-url", http_server = "debug" }
 
 # Components may drive the browser service.
 [[outbound_http.allowed_host]]

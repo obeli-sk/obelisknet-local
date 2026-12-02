@@ -8,7 +8,7 @@ cargo build -q -p obelisknet-local
 export BROWSER_URL=http://127.0.0.1:9195
 # Shared, so the browser can report denials as system events.
 export OBELISK_API_TOKEN=obelisknet-local-e2e-token-000000000000
-"$target/debug/obelisknet-local" browser --app example/app.toml &
+"$target/debug/obelisknet-local" browser --app example/app.toml --server-config example/server.toml &
 browser=$!
 cd example
 obelisk server run --dev --server-config server.toml --app-config app.toml --deployment deployment.toml &

@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 obelisknet-lightpanda = { path = "../../vendor/obelisknet-lightpanda/service" }
+obelisknet-lightpanda-app-toml = { path = "../../vendor/obelisknet-lightpanda/app-toml" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 serde_json = "1"

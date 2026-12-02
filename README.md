@@ -5,12 +5,12 @@ unchanged on a laptop. Currently the `browser` integration.
 
 ## Browser
 
-`obelisknet-local browser --app app.toml` reads the app's `[cloud.integrations.<name>]` table with
-`type = "browser"` and serves the same session API as the cloud on `http://127.0.0.1:9195`. It is
+`obelisknet-local browser --app app.toml --server-config server.toml` reads the app's
+`[cloud.integrations.<name>]` table with `type = "browser"` and serves the same session API as the cloud on `http://127.0.0.1:9195`. It is
 the cloud's service from [obelisknet-lightpanda](https://github.com/obeli-sk/obelisknet-lightpanda)
 with the same Lightpanda release, so steps, request interception, session logs and denial system
-events behave the same. app.toml is re-read when it changes; a change ends open sessions, as the
-cloud's restart does.
+events behave the same. Both files are re-read when they change; a change ends open sessions, as
+the cloud's restart does.
 
 Point the local server at it:
 
@@ -24,9 +24,24 @@ export OBELISK_API_TOKEN=...   # Same for both, so denials show up as system eve
 [integrations]
 origins = ["http://127.0.0.1:9195"]
 
-# Only for debug sessions: the cloud's loopback `debug` server, `--debug-port`.
+# Only for debug sessions: the cloud's loopback `debug` server.
 [http_server.debug]
 listening_addr = "127.0.0.1:9092"
+```
+
+Debug entries name the debug server through a `public_env` variable, never its address, which in
+the cloud is a host detail:
+
+```toml
+# app.toml
+public_http_servers = ["debug"]
+
+[[cloud.integrations.browser.allowed_host]]
+url_prefix = "${DEBUG_BASE_URL}/"
+methods = ["GET"]
+
+[public_env]
+DEBUG_BASE_URL = { type = "internal", source = "http-server-url", http_server = "debug" }
 ```
 
 Differences from the cloud:

@@ -1,11 +1,11 @@
 //! The browser integration: the shared service with Lightpanda started directly, without the
 //! cloud's sandbox, egress proxy and cgroup. Request interception still enforces `allowed_host`.
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use obelisknet_lightpanda::{
     Config, EndReason, LIGHTPANDA_ENV, Launcher, Process, Service, Settings, Spawn, Spawner,
     lightpanda_args,
-    policy::app_toml::{self, DEBUG_SERVER},
 };
+use obelisknet_lightpanda_app_toml::{self as app_toml, DEBUG_SERVER};
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -32,9 +32,10 @@ pub struct Args {
     /// Where the service listens, the cloud's `BROWSER_URL`.
     #[arg(long, default_value = "127.0.0.1:9195")]
     listen: SocketAddr,
-    /// Port of the local Obelisk's `debug` http_server, the only destination of debug sessions.
-    #[arg(long, default_value_t = 9092)]
-    debug_port: u16,
+    /// The local Obelisk's server.toml, whose `debug` http_server debug sessions reach, as the
+    /// cloud's does. Re-read with app.toml; a missing file has no debug server.
+    #[arg(long, default_value = "server.toml")]
+    server_config: PathBuf,
     #[arg(long, env = "LIGHTPANDA")]
     lightpanda: PathBuf,
     /// CA bundle the browser trusts for HTTPS; defaults to `SSL_CERT_FILE`.
@@ -76,9 +77,9 @@ pub async fn run(args: Args) -> Result<()> {
         },
         Config {
             listen: args.listen,
-            debug_port: args.debug_port,
         },
     );
+    service.set_denial_hint(app_toml::denial_hint);
     service.set_obelisk_api(args.obelisk_api.clone(), args.obelisk_api_token.clone());
     let served = watch(&args, &service).await;
     let _ = service.configure(None).await;
@@ -86,16 +87,18 @@ pub async fn run(args: Args) -> Result<()> {
     served
 }
 
-/// Applies app.toml until interrupted; a broken edit keeps the previous settings.
+/// Applies app.toml and server.toml until interrupted; a broken edit keeps the previous
+/// settings.
 async fn watch(args: &Args, service: &Service) -> Result<()> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut applied: Option<String> = None;
+    let mut applied: Option<(String, Option<String>)> = None;
     loop {
         let text = std::fs::read_to_string(&args.app)
-            .with_context(|| format!("Cannot read {}", args.app.display()));
+            .with_context(|| format!("Cannot read {}", args.app.display()))
+            .and_then(|app| Ok((app, read_optional(&args.server_config)?)));
         match text {
             Ok(text) if applied.as_ref() != Some(&text) => {
-                let configured = match settings(&text, args.debug_port) {
+                let configured = match settings(&text.0, text.1.as_deref()) {
                     Ok(settings) => service
                         .configure(settings.as_ref())
                         .await
@@ -107,11 +110,11 @@ async fn watch(args: &Args, service: &Service) -> Result<()> {
                         "Serving the browser on http://{} for {} allowed_host entries{}",
                         args.listen,
                         settings.allowed_host.len(),
-                        if settings.debug {
-                            ", debug sessions allowed"
-                        } else {
-                            ""
-                        }
+                        settings
+                            .debug
+                            .as_ref()
+                            .map(|debug| format!(", debug sessions on port {}", debug.port))
+                            .unwrap_or_default()
                     ),
                     Ok(None) => tracing::warn!("No browser integration in {}", args.app.display()),
                     Err(err) if applied.is_none() => return Err(err),
@@ -131,35 +134,44 @@ async fn watch(args: &Args, service: &Service) -> Result<()> {
     }
 }
 
+fn read_optional(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("Cannot read {}", path.display())),
+    }
+}
+
 /// The browser integration of app.toml, checked like the cloud does when staging the app,
 /// except that the cloud also fits the sessions into `cloud.memory`.
-fn settings(app_toml: &str, debug_port: u16) -> Result<Option<Settings>> {
+fn settings(app_toml: &str, server_toml: Option<&str>) -> Result<Option<Settings>> {
     let app: toml::Table = toml::from_str(app_toml).context("Invalid app.toml")?;
-    let debug = app
-        .get("public_http_servers")
-        .and_then(toml::Value::as_array)
-        .is_some_and(|servers| servers.iter().any(|s| s.as_str() == Some(DEBUG_SERVER)));
-    let integrations = app
-        .get("cloud")
-        .and_then(|cloud| cloud.get("integrations"))
-        .and_then(toml::Value::as_table);
-    let mut browsers = integrations
-        .into_iter()
-        .flatten()
-        .filter(|(_, table)| table.get("type").and_then(toml::Value::as_str) == Some("browser"));
-    let Some((name, table)) = browsers.next() else {
+    let browser = app_toml::browser(&serde_json::to_value(app)?, debug_port(server_toml)?)?;
+    Ok(browser.map(|(_, settings)| settings))
+}
+
+/// Port of server.toml's `debug` http_server.
+fn debug_port(server_toml: Option<&str>) -> Result<Option<u16>> {
+    let Some(server_toml) = server_toml else {
         return Ok(None);
     };
-    if let Some((other, _)) = browsers.next() {
-        bail!("Only one browser integration is allowed, found `{name}` and `{other}`");
-    }
-    let serde_json::Value::Object(table) = serde_json::to_value(table)? else {
-        bail!("Cloud integration `{name}` is not a table");
+    let server: toml::Table = toml::from_str(server_toml).context("Invalid server.toml")?;
+    let Some(addr) = server
+        .get("http_server")
+        .and_then(|servers| servers.get(DEBUG_SERVER))
+        .and_then(|debug| debug.get("listening_addr"))
+    else {
+        return Ok(None);
     };
-    let mut settings = app_toml::parse(name, &table)?;
-    settings.debug = debug;
-    app_toml::validate(&settings, debug_port)?;
-    Ok(Some(settings))
+    let addr: SocketAddr = addr
+        .as_str()
+        .and_then(|addr| addr.parse().ok())
+        .with_context(|| {
+            format!(
+                "server.toml http_server.{DEBUG_SERVER}.listening_addr `{addr}` is not an address"
+            )
+        })?;
+    Ok(Some(addr.port()))
 }
 
 #[derive(Clone)]
@@ -277,19 +289,26 @@ mod tests {
             env = "BROWSER_URL"
             max_ttl.minutes = 5
             [[cloud.integrations.browser.allowed_host]]
-            pattern = "http://127.0.0.1:9092"
+            url_prefix = "${DEBUG_BASE_URL}/"
             methods = ["GET"]
+            [public_env]
+            DEBUG_BASE_URL = { type = "internal", source = "http-server-url", http_server = "debug" }
         "#;
-        let resolved = settings(app, 9092).unwrap().unwrap();
-        assert!(resolved.debug);
+        let server = r#"
+            [http_server.debug]
+            listening_addr = "127.0.0.1:9300"
+        "#;
+        let resolved = settings(app, Some(server)).unwrap().unwrap();
+        assert_eq!(resolved.debug.unwrap().port, 9300);
         assert_eq!(resolved.max_ttl_s, 300);
-        // The debug server's entry needs `debug` in public_http_servers.
+        // Debug entries need the debug server in server.toml and in public_http_servers.
+        assert!(settings_err(app, None).contains("http_server"));
         let refused = app.replace(r#"public_http_servers = ["debug"]"#, "");
-        assert!(settings_err(&refused).contains("public_http_servers"));
-        assert!(settings("app_name = \"a\"", 9092).unwrap().is_none());
+        assert!(settings_err(&refused, Some(server)).contains("public_http_servers"));
+        assert!(settings("app_name = \"a\"", None).unwrap().is_none());
     }
 
-    fn settings_err(app: &str) -> String {
-        format!("{:#}", settings(app, 9092).unwrap_err())
+    fn settings_err(app: &str, server: Option<&str>) -> String {
+        format!("{:#}", settings(app, server).unwrap_err())
     }
 }

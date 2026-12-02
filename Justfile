@@ -1,6 +1,6 @@
-# The local browser for ./example, or another app: just browser path/to/app.toml
-browser app="example/app.toml":
-	cargo run -p obelisknet-local -- browser --app {{app}}
+# The local browser for ./example, or another app: just browser path/to/app.toml path/to/server.toml
+browser app="example/app.toml" server="example/server.toml":
+	cargo run -p obelisknet-local -- browser --app {{app}} --server-config {{server}}
 
 serve:
 	cd example && BROWSER_URL=http://127.0.0.1:9195 obelisk server run --dev --server-config server.toml --app-config app.toml --deployment deployment.toml

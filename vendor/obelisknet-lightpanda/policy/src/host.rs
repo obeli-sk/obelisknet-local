@@ -52,8 +52,7 @@ impl AllowedHost {
         })
     }
 
-    /// Whether the entry is for the loopback `debug` server on `port`. Only debug sessions use
-    /// such entries; normal sessions never reach loopback.
+    /// Whether the entry matches the loopback debug server on `port`.
     pub fn targets_debug(&self, port: u16) -> bool {
         DEBUG_HOSTS
             .iter()
@@ -151,6 +150,13 @@ impl HostPattern {
             (None, None) => port == scheme.default_port(),
         };
         host_ok && port_ok && self.scheme.is_none_or(|expected| expected == scheme)
+    }
+
+    /// Whether the pattern matches nothing but `hosts` on `port` over `scheme`.
+    pub fn only(&self, scheme: Scheme, hosts: &[&str], port: u16) -> bool {
+        !self.wildcard
+            && hosts.contains(&self.host.as_str())
+            && self.matches(scheme, &self.host, port)
     }
 }
 

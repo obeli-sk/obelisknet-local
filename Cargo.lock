@@ -630,14 +630,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "obelisknet-lightpanda-app-toml"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "obelisknet-lightpanda-policy",
+ "regex",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "obelisknet-lightpanda-policy"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "regex",
  "serde",
- "serde_json",
- "url",
 ]
 
 [[package]]
@@ -647,6 +657,7 @@ dependencies = [
  "anyhow",
  "clap",
  "obelisknet-lightpanda",
+ "obelisknet-lightpanda-app-toml",
  "serde_json",
  "tokio",
  "toml",

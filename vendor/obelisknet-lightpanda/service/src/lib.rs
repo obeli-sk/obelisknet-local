@@ -13,7 +13,7 @@ use hyper_util::rt::TokioIo;
 use obelisknet_lightpanda_policy::{
     AllowedHost, DEFAULT_USER_AGENT, EXECUTION_ID_HEADER, execution_id,
 };
-pub use obelisknet_lightpanda_policy::{AllowedHostEntry, Settings};
+pub use obelisknet_lightpanda_policy::{AllowedHostEntry, DebugSettings, Settings};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -53,12 +53,15 @@ const STARTUP: Duration = Duration::from_secs(15);
 /// Wall-clock TTL checks; a resumed machine ends expired sessions at the next one.
 const EXPIRY_CHECK: Duration = Duration::from_secs(1);
 
-/// Where the service listens and which loopback port debug sessions reach.
+/// Where the service listens.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub listen: SocketAddr,
-    pub debug_port: u16,
 }
+
+/// The configuration entry that would allow a denied request: given whether the session is a
+/// debug one, the request's origin and its method. Reported with each denial.
+pub type DenialHint = fn(debug: bool, origin: &str, method: &str) -> String;
 
 /// Why a session ended.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,10 +219,11 @@ impl Session {
 
 struct State {
     settings: Settings,
-    debug_port: u16,
     allowed: Arc<Vec<AllowedHost>>,
+    debug_allowed: Arc<Vec<AllowedHost>>,
     /// Digest of the `allowed_host` entries, in dedupe keys of denial events.
     policy: String,
+    denial_hint: Option<DenialHint>,
     reporter: Arc<sysevent::Reporter>,
     spawner: Box<dyn AnySpawner>,
     /// Sessions by id, including ones still starting (`None`).
@@ -247,6 +251,7 @@ pub struct Service {
     config: Config,
     running: Arc<Mutex<Option<Running>>>,
     reporter: Arc<sysevent::Reporter>,
+    denial_hint: Arc<Mutex<Option<DenialHint>>>,
 }
 
 impl Service {
@@ -256,7 +261,13 @@ impl Service {
             config,
             running: Arc::default(),
             reporter: Arc::new(sysevent::Reporter::new()),
+            denial_hint: Arc::default(),
         }
+    }
+
+    /// Reports `hint` with denials from sessions started after the next configuration.
+    pub fn set_denial_hint(&self, hint: DenialHint) {
+        *self.denial_hint.lock().expect("denial hint") = Some(hint);
     }
 
     /// Obelisk's API and a token for it, for reporting denials as system events.
@@ -281,29 +292,35 @@ impl Service {
         let Some(settings) = settings else {
             return Ok(());
         };
-        let allowed = settings
-            .allowed_host
-            .iter()
-            .map(|entry| {
-                AllowedHost::compile(
-                    &entry.pattern,
-                    &entry.methods,
-                    entry.request_url_regex.as_deref(),
-                )
-                .map_err(|err| anyhow::anyhow!("{err}"))
-            })
-            .collect::<Result<_>>()?;
+        settings.validate()?;
+        let compile = |entries: &[AllowedHostEntry]| {
+            entries
+                .iter()
+                .map(AllowedHostEntry::compile)
+                .collect::<Result<Vec<_>>>()
+        };
+        let allowed = compile(&settings.allowed_host)?;
+        let debug_allowed = compile(
+            settings
+                .debug
+                .as_ref()
+                .map_or(&[], |debug| debug.allowed_host.as_slice()),
+        )?;
         let policy = {
             use sha2::{Digest as _, Sha256};
-            let digest = Sha256::digest(serde_json::to_vec(&settings.allowed_host)?);
+            let digest = Sha256::digest(serde_json::to_vec(&(
+                &settings.allowed_host,
+                &settings.debug,
+            ))?);
             format!("{digest:x}")[..16].to_owned()
         };
         let spawner = self.launcher.configure(settings).await?;
         let state = Arc::new(State {
             settings: settings.clone(),
-            debug_port: self.config.debug_port,
             allowed: Arc::new(allowed),
+            debug_allowed: Arc::new(debug_allowed),
             policy,
+            denial_hint: *self.denial_hint.lock().expect("denial hint"),
             reporter: Arc::clone(&self.reporter),
             spawner,
             sessions: Mutex::default(),
@@ -446,21 +463,23 @@ impl State {
         user_agent: Option<&str>,
         target: Target,
     ) -> Result<Arc<Session>> {
-        let debug = match target {
-            Target::Allowed => false,
-            Target::Debug if !self.settings.debug => bail!(Refused(
+        let debug_port = self.settings.debug.as_ref().map(|debug| debug.port);
+        let rules = match target {
+            Target::Allowed => intercept::Rules::new(Arc::clone(&self.allowed), false, debug_port),
+            Target::Debug if debug_port.is_none() => bail!(Refused(
                 StatusCode::BAD_REQUEST,
-                "Debug sessions need `debug` in app.toml public_http_servers"
+                "Debug sessions are not enabled"
             )),
-            Target::Debug => true,
+            Target::Debug => {
+                intercept::Rules::new(Arc::clone(&self.debug_allowed), true, debug_port)
+            }
         };
-        let rules = intercept::Rules::new(Arc::clone(&self.allowed), debug, self.debug_port);
         if !rules.usable() {
             bail!(Refused(
                 StatusCode::BAD_REQUEST,
                 match target {
-                    Target::Allowed => "No allowed_host entry outside the debug server",
-                    Target::Debug => "No allowed_host entry for the debug server",
+                    Target::Allowed => "No allowed_host entry for normal sessions",
+                    Target::Debug => "No allowed_host entry for debug sessions",
                 }
             ));
         }
@@ -496,6 +515,8 @@ impl State {
             reporter: Arc::clone(&self.reporter),
             session_id: id.to_owned(),
             policy: self.policy.clone(),
+            denial_hint: self.denial_hint.map(|hint| (hint, rules.is_debug())),
+            debug_port: self.settings.debug.as_ref().map(|debug| debug.port),
         }));
         let user_agent = opened
             .user_agent
@@ -686,10 +707,10 @@ struct CreateRequest {
 #[derive(Deserialize, Serialize, Default, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 enum Target {
-    /// The app's `allowed_host` entries.
+    /// The normal `allowed_host` entries, never the debug server.
     #[default]
     Allowed,
-    /// Only the loopback `debug` http_server, so no third-party page shares a session with it.
+    /// Only the loopback debug server, so no third-party page shares a session with it.
     Debug,
 }
 
@@ -1188,23 +1209,24 @@ setTimeout(() => document.forms[0].submit(), 200);
                 lightpanda: std::env::var("LIGHTPANDA").expect("LIGHTPANDA").into(),
                 root: root.clone(),
             },
-            Config { listen, debug_port },
+            Config { listen },
         );
+        browser.set_denial_hint(|debug, origin, method| format!("{debug} {origin} {method}"));
         let settings = Settings {
-            allowed_host: vec![
-                AllowedHostEntry {
-                    pattern: format!("http://localhost:{port}"),
-                    methods: vec!["GET".to_owned()],
-                    request_url_regex: Some(format!("^GET http://localhost:{port}/(done|probe)?$")),
-                },
-                // The debug page and its POST /blocked are allowed; other debug paths are not.
-                AllowedHostEntry {
+            allowed_host: vec![AllowedHostEntry {
+                pattern: format!("http://localhost:{port}"),
+                methods: vec!["GET".to_owned()],
+                request_url_regex: Some(format!("^GET http://localhost:{port}/(done|probe)?$")),
+            }],
+            // The debug page and its POST /blocked are allowed; other debug paths are not.
+            debug: Some(DebugSettings {
+                port: debug_port,
+                allowed_host: vec![AllowedHostEntry {
                     pattern: format!("http://127.0.0.1:{debug_port}"),
                     methods: vec!["*".to_owned()],
                     request_url_regex: Some("^(GET http://[^/]+/|POST .*/blocked)$".to_owned()),
-                },
-            ],
-            debug: true,
+                }],
+            }),
             max_sessions: 1,
             session_memory_mb: 256,
             max_ttl_s: 60,
@@ -1403,7 +1425,7 @@ setTimeout(() => document.forms[0].submit(), 200);
         );
         assert_eq!(
             style[0]["details"]["app_toml"],
-            "[[cloud.integrations.browser.allowed_host]]\npattern = \"https://denied.invalid\"\nmethods = [\"GET\"]"
+            "false https://denied.invalid GET"
         );
         // Many probe GETs, one event.
         assert_eq!(

@@ -98,6 +98,9 @@ pub struct Reporting {
     pub session_id: String,
     /// Digest of the `allowed_host` entries: a changed policy reports its denials again.
     pub policy: String,
+    /// The host's hint, and whether the session is a debug one.
+    pub denial_hint: Option<(super::DenialHint, bool)>,
+    pub debug_port: Option<u16>,
 }
 
 #[derive(Default)]
@@ -215,15 +218,17 @@ impl Log {
             .and_then(url::Url::port_or_known_default)
             .unwrap_or_default();
         // An entry that would allow it; with `request`, one for the host exists but does not
-        // allow this method and URL.
-        let app_toml = parsed
+        // allow this method and URL. None can move a request across the debug server boundary.
+        let to_debug = scheme == "http"
+            && Some(port) == reporting.debug_port
+            && obelisknet_lightpanda_policy::DEBUG_HOSTS.contains(&host);
+        let hint = parsed
             .as_ref()
             .filter(|_| matches!(denied_by, DeniedBy::Host | DeniedBy::Request))
-            .map(|parsed| {
-                format!(
-                    "[[cloud.integrations.browser.allowed_host]]\npattern = \"{}\"\nmethods = [\"{method}\"]",
-                    parsed.origin().ascii_serialization()
-                )
+            .zip(reporting.denial_hint)
+            .filter(|(_, (_, debug))| *debug == to_debug)
+            .map(|(parsed, (hint, debug))| {
+                hint(debug, &parsed.origin().ascii_serialization(), method)
             });
         reporting.reporter.warn(
             sysevent::REQUEST_DENIED,
@@ -241,7 +246,7 @@ impl Log {
                 "port": port,
                 "resource_type": resource_type,
                 "denied_by": denied_by,
-                "app_toml": app_toml,
+                "app_toml": hint,
             }),
         );
     }

@@ -9,17 +9,22 @@ use serde_json::json;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-/// The app's `allowed_host` entries, and which session target uses each.
+/// The entries of one session target.
 pub struct Rules {
     entries: Arc<Vec<AllowedHost>>,
-    /// A debug session: the loopback `debug` http_server and nothing else, further restricted
-    /// by the entries for it. Otherwise entries other than the debug server's.
+    /// A debug session: the loopback debug server and nothing else, further restricted by its
+    /// entries. Otherwise never the debug server.
     debug: bool,
-    debug_port: u16,
+    /// `None` when debug sessions are off.
+    debug_port: Option<u16>,
 }
 
 impl Rules {
-    pub(crate) fn new(entries: Arc<Vec<AllowedHost>>, debug: bool, debug_port: u16) -> Self {
+    pub(crate) fn new(
+        entries: Arc<Vec<AllowedHost>>,
+        debug: bool,
+        debug_port: Option<u16>,
+    ) -> Self {
         Self {
             entries,
             debug,
@@ -43,9 +48,7 @@ impl Rules {
 
     /// Whether this session target has any entry to use.
     pub fn usable(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| entry.targets_debug(self.debug_port) == self.debug)
+        !self.entries.is_empty()
     }
 
     /// Whether the browser may send `method` to `url`, or what refuses it.
@@ -80,7 +83,7 @@ impl Rules {
     }
 
     fn debug_destination(&self, host: &str, port: u16) -> bool {
-        port == self.debug_port && DEBUG_HOSTS.contains(&host)
+        Some(port) == self.debug_port && DEBUG_HOSTS.contains(&host)
     }
 }
 
@@ -151,13 +154,15 @@ mod tests {
                 Some(r"^(GET|POST) https://app\.example\.com/(login|invoices)?$"),
             ),
             entry("https://*.examplecdn.com", &["GET"], None),
-            entry(
-                &format!("http://127.0.0.1:{DEBUG_PORT}"),
-                &["GET", "POST"],
-                Some("/ui"),
-            ),
+            // Settings refuse this entry for normal sessions; the service holds regardless.
+            entry(&format!("http://127.0.0.1:{DEBUG_PORT}"), &["GET"], None),
         ]);
-        let rules = Rules::new(Arc::clone(&entries), false, DEBUG_PORT);
+        let debug_entries = Arc::new(vec![entry(
+            &format!("http://127.0.0.1:{DEBUG_PORT}"),
+            &["GET", "POST"],
+            Some("/ui"),
+        )]);
+        let rules = Rules::new(Arc::clone(&entries), false, Some(DEBUG_PORT));
         assert!(rules.usable());
         let allowed = |method: &str, url: &str| {
             rules
@@ -195,7 +200,7 @@ mod tests {
         ));
 
         // A debug session reaches only the debug server, within its entries.
-        let debug = Rules::new(Arc::clone(&entries), true, DEBUG_PORT);
+        let debug = Rules::new(Arc::clone(&debug_entries), true, Some(DEBUG_PORT));
         assert!(debug.usable());
         let allowed = |method: &str, url: &str| {
             debug
@@ -228,6 +233,8 @@ mod tests {
             &format!("https://127.0.0.1:{DEBUG_PORT}/ui")
         ));
         assert!(!allowed("GET", "https://app.example.com/login"));
+        let with_others = Rules::new(Arc::clone(&entries), true, Some(DEBUG_PORT));
+        assert!(!with_others.host_allowed(Scheme::Https, "app.example.com", 443));
         assert!(debug.host_allowed(Scheme::Http, "127.0.0.1", DEBUG_PORT));
         assert!(!debug.host_allowed(Scheme::Https, "app.example.com", 443));
 
@@ -235,14 +242,13 @@ mod tests {
         let other = Rules::new(
             Arc::new(vec![entry("http://127.0.0.1:9091", &["GET"], None)]),
             true,
-            DEBUG_PORT,
+            Some(DEBUG_PORT),
         );
-        assert!(!other.usable());
         assert!(!other.host_allowed(Scheme::Http, "127.0.0.1", 9091));
-        let rules = |entry, debug| Rules::new(Arc::new(vec![entry]), debug, DEBUG_PORT);
-        assert!(!rules(entry("https://a.com", &["GET"], None), true).usable());
-        let local = entry(&format!("localhost:{DEBUG_PORT}"), &["GET"], None);
-        assert!(!rules(local, false).usable());
+        // Without debug sessions there is no debug server to keep out.
+        let off = Rules::new(Arc::clone(&debug_entries), false, None);
+        assert!(off.host_allowed(Scheme::Http, "127.0.0.1", DEBUG_PORT));
+        assert!(!Rules::new(Arc::new(Vec::new()), false, None).usable());
     }
 
     #[test]
