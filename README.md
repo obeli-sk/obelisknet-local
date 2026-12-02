@@ -59,3 +59,8 @@ the crates and the Lightpanda binary:
 nix flake update obelisknet-lightpanda
 just vendor
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE). Lightpanda, which the browser integration starts as a separate
+process, is AGPL-3.0.
