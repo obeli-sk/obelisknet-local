@@ -41,7 +41,7 @@
           postInstall = ''
             wrapProgram $out/bin/obelisknet-local \
               --set-default LIGHTPANDA ${lightpanda}/bin/lightpanda \
-              --set-default SSL_CERT_FILE ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
+              --set-default LIGHTPANDA_CA_CERT ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
           '';
         };
       in
@@ -53,7 +53,8 @@
         devShells.default = pkgs.mkShell {
           packages = [ rustToolchain obelisk.packages.${system}.default lightpanda pkgs.just pkgs.curl ];
           LIGHTPANDA = "${lightpanda}/bin/lightpanda";
-          SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+          # `nix develop` never sets SSL_CERT_FILE from the shell's definition.
+          LIGHTPANDA_CA_CERT = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
         };
       });
 }

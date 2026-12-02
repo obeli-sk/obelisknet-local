@@ -16,6 +16,8 @@ server=$!
 trap 'kill $server $browser 2>/dev/null; wait' EXIT
 
 for _ in $(seq 1 60); do
+    kill -0 $browser 2>/dev/null || { echo "The browser exited" >&2; exit 1; }
+    kill -0 $server 2>/dev/null || { echo "Obelisk exited" >&2; exit 1; }
     curl -sf http://127.0.0.1:9092/ >/dev/null && break
     sleep 1
 done

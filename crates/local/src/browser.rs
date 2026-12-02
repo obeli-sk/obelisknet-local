@@ -33,9 +33,9 @@ pub struct Args {
     debug_port: u16,
     #[arg(long, env = "LIGHTPANDA")]
     lightpanda: PathBuf,
-    /// CA bundle the browser trusts for HTTPS.
-    #[arg(long, env = "SSL_CERT_FILE")]
-    ca_cert: PathBuf,
+    /// CA bundle the browser trusts for HTTPS; defaults to `SSL_CERT_FILE`.
+    #[arg(long, env = "LIGHTPANDA_CA_CERT")]
+    ca_cert: Option<PathBuf>,
     /// Obelisk API, where denied requests are reported as system events.
     #[arg(long, default_value = "http://127.0.0.1:5005")]
     obelisk_api: String,
@@ -52,13 +52,20 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
+    let ca_cert = args
+        .ca_cert
+        .clone()
+        .or_else(|| std::env::var_os("SSL_CERT_FILE").map(PathBuf::from))
+        .context(
+            "Pass the CA bundle for HTTPS in --ca-cert, LIGHTPANDA_CA_CERT or SSL_CERT_FILE",
+        )?;
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(|| "/tmp".into(), PathBuf::from);
     // Short, since unix socket paths are limited to 108 bytes.
     let root = runtime.join(format!("obelisknet-local-{}", std::process::id()));
     let service = Service::new(
         Local {
             lightpanda: args.lightpanda.clone(),
-            ca_cert: args.ca_cert.clone(),
+            ca_cert,
             root: root.clone(),
             browser_logs: args.browser_logs,
         },
