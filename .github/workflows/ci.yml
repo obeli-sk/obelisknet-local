@@ -1,0 +1,47 @@
+name: Check and test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: nixbuild/nix-quick-install-action@v34
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          nix_conf: |
+            extra-substituters = https://obeli-sk.cachix.org
+            extra-trusted-public-keys = obeli-sk.cachix.org-1:31iM9GWSEhAXvvuTWQ7CvAcwvgRzsuJ9yJghywSd3Jw=
+
+      - name: Populate the nix store
+        run: nix develop --command echo
+
+      - name: Check vendored obelisknet-lightpanda
+        run: nix develop --command just vendor-check
+
+      - name: Format
+        run: nix develop --command cargo fmt --all --check
+
+      - name: Clippy
+        run: nix develop --command cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: nix develop --command cargo test --locked --workspace
+
+      - name: Build the package
+        run: nix build --print-build-logs
+
+      # The example app against a local Obelisk and https://example.com.
+      - name: End-to-end
+        run: nix develop --command just e2e
