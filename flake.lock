@@ -72,13 +72,12 @@
         ]
       },
       "locked": {
-        "lastModified": 1796222330,
-        "narHash": "sha256-pS6kJkxhIq9tgC6utR+3xhOeqUjd3fuD3Bm0a9L1n+U=",
-        "ref": "refs/heads/main",
-        "rev": "32f0a020c39a629ec3e839188870539000700b05",
-        "revCount": 2,
-        "type": "git",
-        "url": "file:///home/tomas/work/workspaces/workflow/apps/obelisknet-lightpanda"
+        "lastModified": 1796225201,
+        "narHash": "sha256-kcpFTfGa3uEIAJZO3qfnlmPMdfYzSQL9bE5hlqV20/U=",
+        "owner": "obeli-sk",
+        "repo": "obelisknet-lightpanda",
+        "rev": "8040732a6a2dd2c6aac203ee56c8de22a48fc09c",
+        "type": "github"
       },
       "original": {
         "owner": "obeli-sk",
