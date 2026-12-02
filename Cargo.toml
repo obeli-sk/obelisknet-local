@@ -1,0 +1,9 @@
+[workspace]
+resolver = "3"
+members = ["crates/local", "vendor/obelisknet-lightpanda/*"]
+
+# The vendored crates inherit these.
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"

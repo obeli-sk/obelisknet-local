@@ -1,0 +1,59 @@
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    flake-utils.url = "github:numtide/flake-utils";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    obelisk = {
+      url = "github:obeli-sk/obelisk/v0.43.0-rc.21";
+      inputs = {
+        nixpkgs.follows = "nixpkgs";
+        flake-utils.follows = "flake-utils";
+      };
+    };
+    # Also the source of vendor/obelisknet-lightpanda, see scripts/update-lightpanda.sh.
+    obelisknet-lightpanda = {
+      url = "github:obeli-sk/obelisknet-lightpanda";
+      inputs = {
+        nixpkgs.follows = "nixpkgs";
+        flake-utils.follows = "flake-utils";
+        rust-overlay.follows = "rust-overlay";
+      };
+    };
+  };
+  outputs = { self, nixpkgs, flake-utils, rust-overlay, obelisk, obelisknet-lightpanda }:
+    flake-utils.lib.eachSystem [ "x86_64-linux" ] (system:
+      let
+        pkgs = import nixpkgs { inherit system; overlays = [ (import rust-overlay) ]; };
+        rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+        rustPlatform = pkgs.makeRustPlatform { cargo = rustToolchain; rustc = rustToolchain; };
+        lightpanda = obelisknet-lightpanda.packages.${system}.lightpanda;
+        local = rustPlatform.buildRustPackage {
+          pname = "obelisknet-local";
+          version = "0.1.0";
+          src = pkgs.lib.cleanSource ./.;
+          cargoLock.lockFile = ./Cargo.lock;
+          cargoBuildFlags = [ "-p" "obelisknet-local" ];
+          doCheck = false;
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          postInstall = ''
+            wrapProgram $out/bin/obelisknet-local \
+              --set-default LIGHTPANDA ${lightpanda}/bin/lightpanda \
+              --set-default SSL_CERT_FILE ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
+          '';
+        };
+      in
+      {
+        packages = {
+          inherit lightpanda;
+          default = local;
+        };
+        devShells.default = pkgs.mkShell {
+          packages = [ rustToolchain obelisk.packages.${system}.default lightpanda pkgs.just pkgs.curl ];
+          LIGHTPANDA = "${lightpanda}/bin/lightpanda";
+          SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+        };
+      });
+}

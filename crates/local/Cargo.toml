@@ -1,0 +1,17 @@
+[package]
+name = "obelisknet-local"
+description = "Obelisk cloud integrations for a local Obelisk server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+obelisknet-lightpanda = { path = "../../vendor/obelisknet-lightpanda/service" }
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "signal", "time"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,0 +1,29 @@
+[package]
+name = "obelisknet-lightpanda"
+description = "HTTP service driving Lightpanda sessions over CDP, with a pluggable launcher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+obelisknet-lightpanda-policy = { path = "../policy" }
+anyhow = "1"
+bytes = "1"
+futures-util = { version = "0.3.31", default-features = false, features = ["sink"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "time", "process", "sync"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+tracing = "0.1"
+url = "2"
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+tracing-subscriber = "0.3"

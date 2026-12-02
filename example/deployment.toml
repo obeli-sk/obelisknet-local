@@ -1,0 +1,27 @@
+# Reads the title of a page in a fresh browser session.
+[[activity_js]]
+name = "read_title"
+ffqn = "browser-example:demo/activity.read-title"
+params = [{ name = "url", type = "string" }, { name = "debug", type = "bool" }]
+return_type = "result<string, string>"
+location = "activity/read-title.js"
+max_retries = 0
+env_vars = ["BROWSER_URL"]
+[[activity_js.allowed_host]]
+url_prefix = "${BROWSER_URL}"
+url_regex_suffix = "/v1/sessions(/[A-Za-z0-9_-]+(/steps)?)?$"
+methods = ["POST", "DELETE"]
+
+# A page of the app itself, which only debug sessions may load.
+[[webhook_endpoint_js]]
+name = "page"
+http_server = "debug"
+location = "webhook/page.js"
+routes = [{ methods = ["GET"], route = "/" }]
+
+# `GET /read?url=...&debug=true` runs the activity and returns the title.
+[[webhook_endpoint_js]]
+name = "read"
+http_server = "external"
+location = "webhook/read.js"
+routes = [{ methods = ["GET"], route = "/read" }]

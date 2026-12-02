@@ -1,0 +1,7 @@
+# The debug server the cloud runs for debug sessions; obelisknet-local's --debug-port.
+[http_server.debug]
+listening_addr = "127.0.0.1:9092"
+
+# Requests to the browser service carry the calling execution's ID, as in the cloud.
+[integrations]
+origins = ["http://127.0.0.1:9195"]
