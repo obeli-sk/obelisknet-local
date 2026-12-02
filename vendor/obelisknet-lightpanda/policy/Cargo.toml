@@ -4,6 +4,7 @@ description = "Browser integration policy: allowed hosts, user agents, execution
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license = "MIT"
 publish = false
 
 [dependencies]

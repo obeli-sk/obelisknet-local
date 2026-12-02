@@ -4,6 +4,7 @@ description = "HTTP service driving Lightpanda sessions over CDP, with a pluggab
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license = "MIT"
 publish = false
 
 [dependencies]

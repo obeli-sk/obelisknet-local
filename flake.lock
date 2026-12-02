@@ -72,11 +72,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796225201,
-        "narHash": "sha256-kcpFTfGa3uEIAJZO3qfnlmPMdfYzSQL9bE5hlqV20/U=",
+        "lastModified": 1796226312,
+        "narHash": "sha256-4V1GOEgyU4FBRCzOV7v6OcCWP1bkH/OB7ivqd3+u/D0=",
         "owner": "obeli-sk",
         "repo": "obelisknet-lightpanda",
-        "rev": "8040732a6a2dd2c6aac203ee56c8de22a48fc09c",
+        "rev": "2a51afd27e2fe1a09784e2e909b2522974a6f108",
         "type": "github"
       },
       "original": {
