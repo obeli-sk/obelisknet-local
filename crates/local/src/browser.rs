@@ -10,6 +10,10 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::process::{Child, Command};
@@ -68,6 +72,7 @@ pub async fn run(args: Args) -> Result<()> {
             ca_cert,
             root: root.clone(),
             browser_logs: args.browser_logs,
+            sessions: Arc::default(),
         },
         Config {
             listen: args.listen,
@@ -83,6 +88,7 @@ pub async fn run(args: Args) -> Result<()> {
 
 /// Applies app.toml until interrupted; a broken edit keeps the previous settings.
 async fn watch(args: &Args, service: &Service) -> Result<()> {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut applied: Option<String> = None;
     loop {
         let text = std::fs::read_to_string(&args.app)
@@ -119,6 +125,7 @@ async fn watch(args: &Args, service: &Service) -> Result<()> {
         }
         tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = terminate.recv() => return Ok(()),
             () = tokio::time::sleep(RELOAD) => {}
         }
     }
@@ -161,6 +168,8 @@ struct Local {
     ca_cert: PathBuf,
     root: PathBuf,
     browser_logs: bool,
+    /// Names session directories, as session IDs are too long for unix socket paths.
+    sessions: Arc<AtomicU64>,
 }
 
 impl Launcher for Local {
@@ -173,7 +182,10 @@ impl Launcher for Local {
 impl Spawner for Local {
     type Process = LocalProcess;
     async fn spawn(&self, spawn: Spawn<'_>) -> Result<LocalProcess> {
-        let dir = self.root.join(spawn.session_id);
+        let dir = self
+            .root
+            .join(self.sessions.fetch_add(1, Ordering::Relaxed).to_string());
+        tracing::debug!(session = spawn.session_id, "Browser in {}", dir.display());
         std::fs::create_dir_all(&dir)?;
         let socket = dir.join("cdp.sock");
         let output = || {
