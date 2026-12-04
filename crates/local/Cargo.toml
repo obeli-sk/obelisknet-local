@@ -13,6 +13,7 @@ obelisknet-lightpanda-app-toml = { path = "../../vendor/obelisknet-lightpanda/ap
 anyhow = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
+const_format = "0.2.37"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

@@ -3,8 +3,22 @@ mod browser;
 
 use clap::{Parser, Subcommand};
 
+// Short git commit, set by Nix builds.
+const GIT_SHA: &str = match option_env!("OBELISKNET_LOCAL_GIT_SHA") {
+    Some(sha) => sha,
+    None => "",
+};
+const GIT_SHA_OPEN: &str = if GIT_SHA.is_empty() { "" } else { " (" };
+const GIT_SHA_CLOSE: &str = if GIT_SHA.is_empty() { "" } else { ")" };
+const LONG_VERSION: &str = const_format::concatcp!(
+    env!("CARGO_PKG_VERSION"),
+    GIT_SHA_OPEN,
+    GIT_SHA,
+    GIT_SHA_CLOSE
+);
+
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version = LONG_VERSION, about)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

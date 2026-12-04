@@ -40,6 +40,8 @@
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "-p" "obelisknet-local" ];
           doCheck = false;
+          # Reported by `obelisknet-local --version`.
+          OBELISKNET_LOCAL_GIT_SHA = self.shortRev or self.dirtyShortRev or "";
           nativeBuildInputs = [ pkgs.makeWrapper ];
           postInstall = ''
             wrapProgram $out/bin/obelisknet-local \
