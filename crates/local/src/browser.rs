@@ -231,7 +231,11 @@ impl Spawner for LocalSpawner {
         } else {
             egress::Policy::Normal(Arc::clone(spawn.rules))
         };
-        let child = self.local.sandbox.spawn(&cdp_dir, &egress_socket, &spawn)?;
+        let child = self
+            .local
+            .sandbox
+            .spawn(&cdp_dir, &socket, &egress_socket, &spawn)
+            .await?;
         let mut egress = JoinSet::new();
         egress.spawn(egress::serve(listener, policy, Arc::clone(spawn.log)));
         Ok(LocalProcess {

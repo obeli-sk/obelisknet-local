@@ -1,16 +1,20 @@
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use obelisknet_lightpanda::{LIGHTPANDA_ENV, Spawn, lightpanda_args};
 use std::{
+    collections::VecDeque,
     ffi::OsString,
+    io::Write as _,
     net::Ipv4Addr,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
 use tokio::{
+    io::{AsyncBufReadExt as _, BufReader},
     net::{TcpListener, UnixStream},
-    process::{Child, Command},
-    task::JoinSet,
+    process::{Child, ChildStderr, Command},
+    task::{JoinHandle, JoinSet},
+    time::Instant,
 };
 
 const HELPER: &str = "/bin/browser-sandbox";
@@ -22,6 +26,9 @@ pub const CDP_SOCKET: &str = "cdp.sock";
 const PROXY_PORT: u16 = 3128;
 const MEMORY_CHECK: Duration = Duration::from_millis(250);
 pub const MEMORY_EXCEEDED: i32 = 125;
+// Matches the service's own wait for the CDP socket.
+const STARTUP: Duration = Duration::from_secs(15);
+const STDERR_TAIL: usize = 20;
 
 #[derive(Clone)]
 pub struct Sandbox {
@@ -72,7 +79,13 @@ impl Sandbox {
         })
     }
 
-    pub fn spawn(&self, cdp_dir: &Path, egress_socket: &Path, spawn: &Spawn<'_>) -> Result<Child> {
+    pub async fn spawn(
+        &self,
+        cdp_dir: &Path,
+        cdp_socket: &Path,
+        egress_socket: &Path,
+        spawn: &Spawn<'_>,
+    ) -> Result<Child> {
         let mut command = Command::new(&self.bwrap);
         command
             .env_clear()
@@ -111,10 +124,58 @@ impl Sandbox {
             .arg(format!("http://127.0.0.1:{PROXY_PORT}"))
             .args(["--ca-cert", CA_CERT])
             .stdin(Stdio::null())
-            .kill_on_drop(true)
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command
             .spawn()
-            .with_context(|| format!("Cannot start Bubblewrap at {}", self.bwrap.display()))
+            .with_context(|| format!("Cannot start Bubblewrap at {}", self.bwrap.display()))?;
+        let stderr = tokio::spawn(relay(child.stderr.take().context("No Bubblewrap stderr")?));
+        started(&mut child, stderr, cdp_socket).await?;
+        Ok(child)
     }
+}
+
+/// Fails with the sandbox's stderr if it exits before the browser creates its CDP socket.
+async fn started(child: &mut Child, stderr: JoinHandle<Vec<String>>, socket: &Path) -> Result<()> {
+    let deadline = Instant::now() + STARTUP;
+    while !socket.exists() && Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            let tail = tokio::time::timeout(Duration::from_secs(1), stderr)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            if tail.is_empty() {
+                bail!("Bubblewrap ended before the browser started ({status})");
+            }
+            bail!(
+                "Bubblewrap ended before the browser started ({status}):\n{}",
+                tail.join("\n")
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+/// Copies the sandbox's stderr to ours, returning its last lines at EOF.
+async fn relay(stderr: ChildStderr) -> Vec<String> {
+    let mut reader = BufReader::new(stderr);
+    let mut tail = VecDeque::with_capacity(STDERR_TAIL);
+    let mut line = Vec::new();
+    while reader
+        .read_until(b'\n', &mut line)
+        .await
+        .is_ok_and(|read| read > 0)
+    {
+        let _ = std::io::stderr().write_all(&line);
+        if tail.len() == STDERR_TAIL {
+            tail.pop_front();
+        }
+        tail.push_back(String::from_utf8_lossy(&line).trim_end().to_owned());
+        line.clear();
+    }
+    tail.into()
 }
 
 fn executable(path: &Path) -> Result<PathBuf> {
