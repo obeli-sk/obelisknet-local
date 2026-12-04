@@ -191,53 +191,34 @@ struct Local {
 }
 
 impl Launcher for Local {
-    type Spawner = LocalSpawner;
-    async fn configure(&self, settings: &Settings) -> Result<LocalSpawner> {
-        Ok(LocalSpawner {
-            local: self.clone(),
-            debug: settings
-                .debug
-                .as_ref()
-                .map(egress::DebugTarget::new)
-                .transpose()?
-                .map(Arc::new),
-        })
+    type Spawner = Local;
+    async fn configure(&self, _: &Settings) -> Result<Local> {
+        Ok(self.clone())
     }
 }
 
-struct LocalSpawner {
-    local: Local,
-    debug: Option<Arc<egress::DebugTarget>>,
-}
-
-impl Spawner for LocalSpawner {
+impl Spawner for Local {
     type Process = LocalProcess;
     async fn spawn(&self, spawn: Spawn<'_>) -> Result<LocalProcess> {
         let dir = tempfile::Builder::new()
             .prefix("s-")
-            .tempdir_in(&self.local.root)?;
+            .tempdir_in(&self.root)?;
         let cdp_dir = dir.path().join("cdp");
         std::fs::create_dir(&cdp_dir)?;
         let socket = cdp_dir.join(sandbox::CDP_SOCKET);
         let egress_socket = dir.path().join("egress.sock");
         let listener =
             UnixListener::bind(&egress_socket).context("Cannot bind browser egress socket")?;
-        let policy = if spawn.rules.is_debug() {
-            egress::Policy::Debug(Arc::clone(
-                self.debug
-                    .as_ref()
-                    .context("No debug listener configured")?,
-            ))
-        } else {
-            egress::Policy::Normal(Arc::clone(spawn.rules))
-        };
         let child = self
-            .local
             .sandbox
             .spawn(&cdp_dir, &socket, &egress_socket, &spawn)
             .await?;
         let mut egress = JoinSet::new();
-        egress.spawn(egress::serve(listener, policy, Arc::clone(spawn.log)));
+        egress.spawn(egress::serve(
+            listener,
+            Arc::clone(spawn.rules),
+            Arc::clone(spawn.log),
+        ));
         Ok(LocalProcess {
             child,
             egress,

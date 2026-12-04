@@ -29,11 +29,13 @@ use std::{
 use tokio::{net::TcpListener, sync::Notify, task::AbortHandle};
 
 mod cdp;
+mod debug_proxy;
 mod intercept;
 mod log;
 mod steps;
 mod sysevent;
 
+pub use debug_proxy::strip_hop_headers;
 pub use intercept::Rules;
 pub use log::{DeniedBy, Log};
 pub use obelisknet_lightpanda_policy as policy;

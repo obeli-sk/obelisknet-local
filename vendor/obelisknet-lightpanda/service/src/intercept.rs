@@ -53,6 +53,15 @@ impl Rules {
 
     /// Whether the browser may send `method` to `url`, or what refuses it.
     pub fn request_allowed(&self, method: &str, url: &url::Url) -> Result<(), DeniedBy> {
+        self.check_request(method, url, true)
+    }
+
+    pub(crate) fn check_request(
+        &self,
+        method: &str,
+        url: &url::Url,
+        allow_implicit_preflight: bool,
+    ) -> Result<(), DeniedBy> {
         let scheme = match url.scheme() {
             "http" => Scheme::Http,
             "https" => Scheme::Https,
@@ -66,8 +75,8 @@ impl Rules {
         if !self.host_allowed(scheme, host, port) {
             return Err(DeniedBy::Host);
         }
-        // A CORS preflight follows the request it guards, which was checked already.
-        if method == "OPTIONS" {
+        // CDP checks the request a CORS preflight guards before it checks the preflight.
+        if method == "OPTIONS" && allow_implicit_preflight {
             return Ok(());
         }
         let url = without_query(url);

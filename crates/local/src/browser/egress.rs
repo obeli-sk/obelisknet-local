@@ -4,10 +4,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt as _, Empty, combinators::BoxBody};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, header, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use obelisknet_lightpanda::{
-    DebugSettings, DeniedBy, Log, Rules,
-    policy::{AllowedHost, DEBUG_HOSTS, Scheme},
-};
+use obelisknet_lightpanda::{DeniedBy, Log, Rules, policy::Scheme, strip_hop_headers};
 use std::{
     convert::Infallible,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -25,60 +22,13 @@ use url::{Position, Url};
 pub const MAX_CONNECTIONS: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub enum Policy {
-    Normal(Arc<Rules>),
-    Debug(Arc<DebugTarget>),
-}
-
-pub struct DebugTarget {
-    port: u16,
-    allowed: Vec<AllowedHost>,
-}
-
-impl DebugTarget {
-    pub fn new(settings: &DebugSettings) -> Result<Self> {
-        Ok(Self {
-            port: settings.port,
-            allowed: settings
-                .allowed_host
-                .iter()
-                .map(|entry| entry.compile())
-                .collect::<Result<_>>()?,
-        })
-    }
-
-    fn allows(&self, method: &Method, url: &Url) -> bool {
-        // A debug route may decode escapes after the proxy checks its prefix.
-        let ambiguous = url.path().as_bytes().windows(3).any(|escape| {
-            escape[0] == b'%'
-                && [b"2f", b"5c", b"25"]
-                    .iter()
-                    .any(|encoded| escape[1..].eq_ignore_ascii_case(*encoded))
-        });
-        !ambiguous
-            && url.host_str().is_some_and(|host| {
-                DEBUG_HOSTS.contains(&host)
-                    && url.port_or_known_default() == Some(self.port)
-                    && self.allowed.iter().any(|entry| {
-                        entry.allows(
-                            method.as_str(),
-                            Scheme::Http,
-                            host,
-                            self.port,
-                            &url[..Position::AfterPath],
-                        )
-                    })
-            })
-    }
-}
-
 struct Proxy {
-    policy: Policy,
+    rules: Arc<Rules>,
     log: Arc<Log>,
 }
 
-pub async fn serve(listener: UnixListener, policy: Policy, log: Arc<Log>) -> Result<()> {
-    let proxy = Arc::new(Proxy { policy, log });
+pub async fn serve(listener: UnixListener, rules: Arc<Rules>, log: Arc<Log>) -> Result<()> {
+    let proxy = Arc::new(Proxy { rules, log });
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -120,10 +70,10 @@ impl Proxy {
         request: Request<Incoming>,
         tunnel: &mpsc::Sender<Tunnel>,
     ) -> Result<Reply> {
+        if self.rules.is_debug() {
+            return self.rules.proxy_debug_http(request, &self.log).await;
+        }
         if request.method() == Method::CONNECT {
-            let Policy::Normal(rules) = &self.policy else {
-                bail!("Debug sessions accept only HTTP requests");
-            };
             let authority = request
                 .uri()
                 .authority()
@@ -134,9 +84,7 @@ impl Proxy {
                 request.uri().scheme().is_none() && request.uri().path().is_empty(),
                 "Invalid CONNECT target"
             );
-            let upstream = self
-                .connect_public(rules, Scheme::Https, host, port)
-                .await?;
+            let upstream = self.connect_public(Scheme::Https, host, port).await?;
             tunnel.try_send((hyper::upgrade::on(request), upstream))?;
             return Ok(status(StatusCode::OK));
         }
@@ -153,36 +101,16 @@ impl Proxy {
         );
         let host = url.host_str().context("Missing HTTP host")?;
         let port = url.port_or_known_default().context("Missing HTTP port")?;
-        let upstream = match &self.policy {
-            Policy::Normal(rules) => {
-                if let Err(denied) = rules.request_allowed(parts.method.as_str(), &url) {
-                    self.log.request(
-                        parts.method.as_str(),
-                        &url[..Position::AfterPath],
-                        None,
-                        Some(denied),
-                    );
-                    bail!("Request denied");
-                }
-                self.connect_public(rules, Scheme::Http, host, port).await?
-            }
-            Policy::Debug(target) => {
-                if !target.allows(&parts.method, &url) {
-                    self.log.request(
-                        parts.method.as_str(),
-                        &url[..Position::AfterPath],
-                        None,
-                        Some(DeniedBy::Request),
-                    );
-                    bail!("Debug request denied");
-                }
-                timeout(
-                    CONNECT_TIMEOUT,
-                    TcpStream::connect((Ipv4Addr::LOCALHOST, target.port)),
-                )
-                .await??
-            }
-        };
+        if let Err(denied) = self.rules.request_allowed(parts.method.as_str(), &url) {
+            self.log.request(
+                parts.method.as_str(),
+                &url[..Position::AfterPath],
+                None,
+                Some(denied),
+            );
+            bail!("Request denied");
+        }
+        let upstream = self.connect_public(Scheme::Http, host, port).await?;
 
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(upstream)).await?;
@@ -207,14 +135,8 @@ impl Proxy {
         Ok(Response::from_parts(parts, body.boxed()))
     }
 
-    async fn connect_public(
-        &self,
-        rules: &Rules,
-        scheme: Scheme,
-        host: &str,
-        port: u16,
-    ) -> Result<TcpStream> {
-        if !rules.host_allowed(scheme, host, port) {
+    async fn connect_public(&self, scheme: Scheme, host: &str, port: u16) -> Result<TcpStream> {
+        if !self.rules.host_allowed(scheme, host, port) {
             self.log.connection_denied(host, port, DeniedBy::Host);
             bail!("Host not allowed");
         }
@@ -238,31 +160,6 @@ fn status(code: StatusCode) -> Reply {
     let mut response = Response::new(Empty::new().map_err(|never| match never {}).boxed());
     *response.status_mut() = code;
     response
-}
-
-fn strip_hop_headers(headers: &mut header::HeaderMap) {
-    let nominated: Vec<_> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
-        .filter_map(|name| header::HeaderName::from_bytes(name.trim_ascii()).ok())
-        .collect();
-    for name in nominated {
-        headers.remove(name);
-    }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "proxy-authorization",
-        "proxy-authenticate",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ] {
-        headers.remove(name);
-    }
 }
 
 fn is_public(ip: IpAddr) -> bool {
@@ -297,85 +194,6 @@ fn public_v6(ip: Ipv6Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http_body_util::Full;
-    use obelisknet_lightpanda::AllowedHostEntry;
-    use tokio::{
-        io::{AsyncReadExt as _, AsyncWriteExt as _},
-        net::TcpListener,
-    };
-
-    #[tokio::test]
-    async fn debug_proxy_enforces_http_policy_before_forwarding() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let origin = format!("http://127.0.0.1:{port}");
-        let policy = Policy::Debug(Arc::new(
-            DebugTarget::new(&DebugSettings {
-                port,
-                allowed_host: vec![AllowedHostEntry {
-                    pattern: origin.clone(),
-                    methods: vec!["GET".to_owned()],
-                    request_url_regex: Some(format!(r"^GET {}/ui/", origin.replace('.', r"\."))),
-                }],
-            })
-            .unwrap(),
-        ));
-        let proxy = Arc::new(Proxy {
-            policy,
-            log: Arc::default(),
-        });
-        let upstream = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let service = service_fn(|request: Request<Incoming>| async move {
-                assert_eq!(request.uri(), "/ui/index?theme=dark");
-                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"debug page"))))
-            });
-            hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), service)
-                .await
-                .unwrap();
-        });
-
-        for (request_line, headers) in [
-            (format!("POST {origin}/ui/index"), ""),
-            (format!("OPTIONS {origin}/ui/index"), ""),
-            (format!("GET {origin}/other"), ""),
-            (format!("GET {origin}/ui/%2Findex"), ""),
-            (format!("CONNECT 127.0.0.1:{port}"), ""),
-            (
-                format!("GET {origin}/ui/index"),
-                "Connection: Upgrade\r\nUpgrade: websocket\r\n",
-            ),
-        ] {
-            let response = send(Arc::clone(&proxy), &request_line, headers).await;
-            assert!(
-                response.starts_with("HTTP/1.1 403"),
-                "{request_line}: {response}"
-            );
-        }
-        let response = send(proxy, &format!("GET {origin}/ui/index?theme=dark"), "").await;
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(response.ends_with("debug page"));
-        upstream.await.unwrap();
-    }
-
-    async fn send(proxy: Arc<Proxy>, request_line: &str, headers: &str) -> String {
-        let (server, mut client) = UnixStream::pair().unwrap();
-        let server = tokio::spawn(proxy.connection(server));
-        client
-            .write_all(
-                format!("{request_line} HTTP/1.1\r\nHost: 127.0.0.1\r\n{headers}\r\n").as_bytes(),
-            )
-            .await
-            .unwrap();
-        let mut response = String::new();
-        timeout(Duration::from_secs(2), client.read_to_string(&mut response))
-            .await
-            .unwrap()
-            .unwrap();
-        server.await.unwrap();
-        response
-    }
 
     #[test]
     fn normal_egress_uses_public_addresses() {
