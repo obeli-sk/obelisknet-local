@@ -3,7 +3,7 @@ mod browser;
 
 use clap::{Parser, Subcommand};
 
-// Short git commit, set by Nix builds.
+// Short git commit, from the flake revision or `git` in build.rs.
 const GIT_SHA: &str = match option_env!("OBELISKNET_LOCAL_GIT_SHA") {
     Some(sha) => sha,
     None => "",
