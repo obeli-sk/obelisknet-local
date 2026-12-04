@@ -235,8 +235,10 @@ struct State {
     tombstones: Mutex<VecDeque<Tombstone>>,
 }
 
+#[derive(Clone)]
 struct Tombstone {
     id: String,
+    root_execution_id: String,
     reason: EndReason,
     at: SystemTime,
     /// Dropped after [`LOG_RETENTION`].
@@ -373,24 +375,18 @@ impl State {
             .flatten()
     }
 
-    fn tombstone(&self, id: &str) -> Option<(EndReason, SystemTime)> {
-        self.tombstones
-            .lock()
-            .expect("tombstones")
-            .iter()
-            .find(|tombstone| tombstone.id == id)
-            .map(|tombstone| (tombstone.reason, tombstone.at))
+    fn owned_session(&self, id: &str, root: &str) -> Option<Arc<Session>> {
+        self.session(id)
+            .filter(|session| root_execution_id(&session.execution_id) == root)
     }
 
-    /// An ended session's log, within [`LOG_RETENTION`].
-    fn ended_log(&self, id: &str) -> Option<Arc<log::Log>> {
+    fn owned_tombstone(&self, id: &str, root: &str) -> Option<Tombstone> {
         self.tombstones
             .lock()
             .expect("tombstones")
             .iter()
-            .find(|tombstone| tombstone.id == id)
-            .filter(|tombstone| retained(tombstone.at))
-            .and_then(|tombstone| tombstone.log.clone())
+            .find(|tombstone| tombstone.id == id && tombstone.root_execution_id == root)
+            .cloned()
     }
 
     async fn end_all(&self, reason: EndReason) {
@@ -449,6 +445,7 @@ impl State {
             }
             tombstones.push_back(Tombstone {
                 id: id.to_owned(),
+                root_execution_id: root_execution_id(&session.execution_id).to_owned(),
                 reason,
                 at: SystemTime::now(),
                 log: Some(Arc::clone(&session.log)),
@@ -732,10 +729,11 @@ async fn handle(state: &Arc<State>, request: Request<Incoming>) -> Reply {
             "Missing or invalid Obelisk-Int-Execution-Id header",
         );
     };
+    let root = root_execution_id(&caller);
     match (request.method().clone(), segments.as_slice()) {
         (Method::GET, ["v1", "sessions"]) => list(state),
         (Method::POST, ["v1", "sessions"]) => create(state, caller, request).await,
-        (Method::GET, ["v1", "sessions", id]) => status(state, id).await,
+        (Method::GET, ["v1", "sessions", id]) => status(state, id, root).await,
         (Method::DELETE, ["v1", "sessions", id]) => match state.session(id) {
             Some(session) => {
                 session.end(EndReason::Deleted);
@@ -743,10 +741,12 @@ async fn handle(state: &Arc<State>, request: Request<Incoming>) -> Reply {
                 state.ended(id).await;
                 reply(StatusCode::OK, &json!({"id": id}))
             }
-            None => missing(state, id),
+            None => missing(state, id, root),
         },
-        (Method::POST, ["v1", "sessions", id, "steps"]) => run_steps(state, id, request).await,
-        (Method::GET, ["v1", "sessions", id, "log"]) => session_log(state, id, request.uri()),
+        (Method::POST, ["v1", "sessions", id, "steps"]) => {
+            run_steps(state, id, root, request).await
+        }
+        (Method::GET, ["v1", "sessions", id, "log"]) => session_log(state, id, root, request.uri()),
         _ => error(StatusCode::NOT_FOUND, "Not found"),
     }
 }
@@ -757,6 +757,10 @@ fn caller(request: &Request<Incoming>) -> Option<String> {
         (Some(Ok(value)), None) if execution_id(value) => Some(value.to_owned()),
         _ => None,
     }
+}
+
+fn root_execution_id(id: &str) -> &str {
+    id.split_once('.').map_or(id, |(root, _)| root)
 }
 
 /// Open sessions, oldest first.
@@ -778,14 +782,21 @@ fn list(state: &State) -> Reply {
     reply(StatusCode::OK, &json!({ "sessions": sessions }))
 }
 
-fn missing(state: &State, id: &str) -> Reply {
-    match state.tombstone(id) {
-        Some((reason, at)) => reply(
-            StatusCode::GONE,
-            &json!({"error": "Session ended", "id": id, "end_reason": reason, "ended_at": timestamp(at)}),
-        ),
-        None => error(StatusCode::NOT_FOUND, "No such session"),
-    }
+fn missing(state: &State, id: &str, root: &str) -> Reply {
+    state
+        .owned_tombstone(id, root)
+        .map_or_else(no_session, |ended| gone(&ended))
+}
+
+fn no_session() -> Reply {
+    error(StatusCode::NOT_FOUND, "No such session")
+}
+
+fn gone(ended: &Tombstone) -> Reply {
+    reply(
+        StatusCode::GONE,
+        &json!({"error": "Session ended", "id": ended.id, "end_reason": ended.reason, "ended_at": timestamp(ended.at)}),
+    )
 }
 
 fn default_ttl_s(max_ttl_s: u32) -> u32 {
@@ -837,9 +848,9 @@ async fn create(state: &Arc<State>, caller: String, request: Request<Incoming>) 
     }
 }
 
-async fn status(state: &Arc<State>, id: &str) -> Reply {
-    let Some(session) = state.session(id) else {
-        return missing(state, id);
+async fn status(state: &Arc<State>, id: &str, root: &str) -> Reply {
+    let Some(session) = state.owned_session(id, root) else {
+        return missing(state, id, root);
     };
     let mut body = json!({"id": id, "expires_at": timestamp(session.expires_at)});
     // A running batch holds the page; its URL is in that batch's result.
@@ -856,7 +867,23 @@ async fn status(state: &Arc<State>, id: &str) -> Reply {
 }
 
 /// What the session did so far, or until it ended; `?after=<seq>` returns only newer entries.
-fn session_log(state: &State, id: &str, uri: &hyper::Uri) -> Reply {
+fn session_log(state: &State, id: &str, root: &str, uri: &hyper::Uri) -> Reply {
+    let mut body = json!({"id": id});
+    let log = if let Some(session) = state.owned_session(id, root) {
+        body["state"] = "open".into();
+        body["expires_at"] = timestamp(session.expires_at).into();
+        Arc::clone(&session.log)
+    } else if let Some(ended) = state.owned_tombstone(id, root) {
+        let Some(log) = ended.log.as_ref().filter(|_| retained(ended.at)) else {
+            return gone(&ended);
+        };
+        body["state"] = "ended".into();
+        body["end_reason"] = json!(ended.reason);
+        body["ended_at"] = timestamp(ended.at).into();
+        Arc::clone(log)
+    } else {
+        return no_session();
+    };
     let after = match uri.query().map(|query| {
         url::form_urlencoded::parse(query.as_bytes())
             .find(|(key, _)| key == "after")
@@ -868,22 +895,6 @@ fn session_log(state: &State, id: &str, uri: &hyper::Uri) -> Reply {
         Some(Some(Ok(after))) => Some(after),
         _ => None,
     };
-    let mut body = json!({"id": id});
-    let log = if let Some(session) = state.session(id) {
-        body["state"] = "open".into();
-        body["expires_at"] = timestamp(session.expires_at).into();
-        Arc::clone(&session.log)
-    } else if let Some((reason, at)) = state.tombstone(id) {
-        let Some(log) = state.ended_log(id) else {
-            return missing(state, id);
-        };
-        body["state"] = "ended".into();
-        body["end_reason"] = json!(reason);
-        body["ended_at"] = timestamp(at).into();
-        log
-    } else {
-        return missing(state, id);
-    };
     let (entries, dropped) = log.entries(after);
     let mut entries = serde_json::to_value(entries).unwrap_or_default();
     steps::scrub(&mut entries, &log.secrets());
@@ -892,9 +903,9 @@ fn session_log(state: &State, id: &str, uri: &hyper::Uri) -> Reply {
     reply(StatusCode::OK, &body)
 }
 
-async fn run_steps(state: &Arc<State>, id: &str, request: Request<Incoming>) -> Reply {
-    let Some(session) = state.session(id) else {
-        return missing(state, id);
+async fn run_steps(state: &Arc<State>, id: &str, root: &str, request: Request<Incoming>) -> Reply {
+    let Some(session) = state.owned_session(id, root) else {
+        return missing(state, id, root);
     };
     let key = request
         .headers()
@@ -1247,17 +1258,22 @@ setTimeout(() => document.forms[0].submit(), 200);
             .await
             .unwrap();
         assert_eq!(anonymous.status(), StatusCode::BAD_REQUEST);
-        let client = reqwest::Client::builder()
-            .default_headers(
-                [(
-                    header::HeaderName::from_static(EXECUTION_ID_HEADER),
-                    HeaderValue::from_static(caller),
-                )]
-                .into_iter()
-                .collect(),
-            )
-            .build()
-            .unwrap();
+        let client_for = |execution| {
+            reqwest::Client::builder()
+                .default_headers(
+                    [(
+                        header::HeaderName::from_static(EXECUTION_ID_HEADER),
+                        HeaderValue::from_static(execution),
+                    )]
+                    .into_iter()
+                    .collect(),
+                )
+                .build()
+                .unwrap()
+        };
+        let client = client_for(caller);
+        let sibling = client_for("E_01KAV3D5R8X1M8C2Y6Y0Q8ZJ9T.n:tools_7.o:1_0");
+        let other_root = client_for("E_01KAV3D5R8X1M8C2Y6Y0Q8ZJ9V");
         let base = format!("http://{listen}/v1/sessions");
         let created: Value = client
             .post(&base)
@@ -1273,7 +1289,7 @@ setTimeout(() => document.forms[0].submit(), 200);
         let id = created["id"].as_str().unwrap();
         let full = client.post(&base).json(&json!({})).send().await.unwrap();
         assert_eq!(full.status(), StatusCode::TOO_MANY_REQUESTS);
-        let listed: Value = client
+        let listed: Value = other_root
             .get(&base)
             .send()
             .await
@@ -1286,8 +1302,22 @@ setTimeout(() => document.forms[0].submit(), 200);
         assert_eq!(listed["sessions"][0]["execution_id"], caller);
         assert_eq!(listed["sessions"][0]["target"], "allowed");
 
+        let session_url = format!("{base}/{id}");
+        let log_url = format!("{session_url}/log");
+        for url in [&session_url, &log_url] {
+            let response = other_root.get(url).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        let response = other_root
+            .post(format!("{session_url}/steps"))
+            .json(&json!({"steps": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
         let batch = steps(
-            &client,
+            &sibling,
             &base,
             id,
             json!([
@@ -1322,6 +1352,10 @@ setTimeout(() => document.forms[0].submit(), 200);
         assert!(batch["url"].as_str().unwrap().contains("pass=[REDACTED]&"));
         assert_eq!(results[10]["value"], DEFAULT_USER_AGENT);
         assert_eq!(batch["title"], "Done");
+        assert_eq!(
+            sibling.get(&session_url).send().await.unwrap().status(),
+            StatusCode::OK
+        );
         // Interception refuses what a connection filter would, so it never sees it.
         assert_eq!(batch["denied_hosts"], json!([]));
         assert_eq!(
@@ -1366,7 +1400,7 @@ setTimeout(() => document.forms[0].submit(), 200);
                 Some(after) => format!("{base}/{id}/log?after={after}"),
                 None => format!("{base}/{id}/log"),
             };
-            let client = client.clone();
+            let client = sibling.clone();
             async move {
                 client
                     .get(url)
@@ -1473,11 +1507,15 @@ setTimeout(() => document.forms[0].submit(), 200);
             .await
             .unwrap();
         assert_eq!(debug["error"], "Too many browser sessions");
-        let deleted = client.delete(format!("{base}/{id}")).send().await.unwrap();
+        let deleted = other_root.delete(&session_url).send().await.unwrap();
         assert!(deleted.status().is_success());
-        let gone = client.get(format!("{base}/{id}")).send().await.unwrap();
+        let gone = sibling.get(&session_url).send().await.unwrap();
         assert_eq!(gone.status(), StatusCode::GONE);
         assert_eq!(gone.json::<Value>().await.unwrap()["end_reason"], "deleted");
+        for url in [&session_url, &log_url] {
+            let response = other_root.get(url).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
         // An ended session's log stays readable.
         let ended = log(Some(last)).await;
         assert_eq!(ended["state"], "ended");
