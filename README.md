@@ -44,13 +44,18 @@ methods = ["GET"]
 DEBUG_BASE_URL = { type = "internal", source = "http-server-url", http_server = "debug" }
 ```
 
-Differences from the cloud:
+Lightpanda runs in rootless Bubblewrap, which requires Linux with unprivileged user namespaces.
+The sandbox starts with a clean environment and exposes only the runtime dependencies, CA
+bundle and the session's sockets. The Nix package and dev shell supply Bubblewrap and the
+browser runtime closure.
 
-- Lightpanda runs as your user, without the sandbox, egress proxy or firewall. Only request
-  interception enforces `allowed_host`, and a normal session is not stopped from reaching loopback
-  or private addresses by a page that bypasses interception.
-- Session memory is checked by resident size instead of a cgroup limit, and sessions are not
-  fitted into `cloud.memory`.
+Each session reaches the network through its own proxy. Normal sessions can reach allowed
+public destinations. Debug sessions can reach only the configured `127.0.0.1` debug listener,
+and the proxy checks its allowed methods and paths. CDP interception checks HTTPS methods and
+paths inside Lightpanda, since the proxy forwards TLS without decrypting it.
+
+The local memory limit checks Lightpanda's resident size. The cloud uses cgroups and fits
+session memory into `cloud.memory`.
 
 ## Example
 

@@ -1,28 +1,23 @@
-//! The browser integration: the shared service with Lightpanda started directly, without the
-//! cloud's sandbox, egress proxy and cgroup. Request interception still enforces `allowed_host`.
-use anyhow::{Context as _, Result};
+//! The browser integration with a rootless sandbox and per-session egress proxy.
+mod egress;
+pub mod sandbox;
+
+use anyhow::{Context as _, Result, ensure};
 use obelisknet_lightpanda::{
-    Config, EndReason, LIGHTPANDA_ENV, Launcher, Process, Service, Settings, Spawn, Spawner,
-    lightpanda_args,
+    Config, EndReason, Launcher, Process, Service, Settings, Spawn, Spawner,
 };
 use obelisknet_lightpanda_app_toml::{self as app_toml, DEBUG_SERVER};
 use std::{
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    process::Stdio,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
-use tokio::process::{Child, Command};
+use tempfile::TempDir;
+use tokio::{net::UnixListener, process::Child, task::JoinSet};
 
 /// How often app.toml is checked for changes.
 const RELOAD: Duration = Duration::from_secs(1);
-/// How often a browser's memory is checked against its session limit.
-const MEMORY_CHECK: Duration = Duration::from_millis(250);
-
 #[derive(clap::Args)]
 pub struct Args {
     /// The app.toml with a `[cloud.integrations.<name>]` table of `type = "browser"`; re-read
@@ -38,6 +33,12 @@ pub struct Args {
     server_config: PathBuf,
     #[arg(long, env = "LIGHTPANDA")]
     lightpanda: PathBuf,
+    /// Rootless Bubblewrap executable.
+    #[arg(long, env = "OBELISKNET_BWRAP", default_value = "bwrap")]
+    bwrap: PathBuf,
+    /// Nix runtime dependencies, as listed in a closureInfo store-paths file.
+    #[arg(long, env = "OBELISKNET_BROWSER_CLOSURE")]
+    runtime_closure: Option<PathBuf>,
     /// CA bundle the browser trusts for HTTPS; defaults to `SSL_CERT_FILE`.
     #[arg(long, env = "LIGHTPANDA_CA_CERT")]
     ca_cert: Option<PathBuf>,
@@ -65,15 +66,21 @@ pub async fn run(args: Args) -> Result<()> {
             "Pass the CA bundle for HTTPS in --ca-cert, LIGHTPANDA_CA_CERT or SSL_CERT_FILE",
         )?;
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(|| "/tmp".into(), PathBuf::from);
-    // Short, since unix socket paths are limited to 108 bytes.
-    let root = runtime.join(format!("obelisknet-local-{}", std::process::id()));
+    let root = tempfile::Builder::new()
+        .prefix("obk-")
+        .tempdir_in(runtime)
+        .context("Cannot create a private browser runtime directory")?;
+    let sandbox = sandbox::Sandbox::new(
+        &args.bwrap,
+        &args.lightpanda,
+        &ca_cert,
+        args.runtime_closure.as_deref(),
+        args.browser_logs,
+    )?;
     let service = Service::new(
         Local {
-            lightpanda: args.lightpanda.clone(),
-            ca_cert,
-            root: root.clone(),
-            browser_logs: args.browser_logs,
-            sessions: Arc::default(),
+            sandbox,
+            root: root.path().to_owned(),
         },
         Config {
             listen: args.listen,
@@ -83,7 +90,6 @@ pub async fn run(args: Args) -> Result<()> {
     service.set_obelisk_api(args.obelisk_api.clone(), args.obelisk_api_token.clone());
     let served = watch(&args, &service).await;
     let _ = service.configure(None).await;
-    let _ = std::fs::remove_dir_all(&root);
     served
 }
 
@@ -171,79 +177,77 @@ fn debug_port(server_toml: Option<&str>) -> Result<Option<u16>> {
                 "server.toml http_server.{DEBUG_SERVER}.listening_addr `{addr}` is not an address"
             )
         })?;
+    ensure!(
+        addr.ip() == Ipv4Addr::LOCALHOST && addr.port() != 0,
+        "The browser debug listener must use 127.0.0.1 and a fixed port"
+    );
     Ok(Some(addr.port()))
 }
 
 #[derive(Clone)]
 struct Local {
-    lightpanda: PathBuf,
-    ca_cert: PathBuf,
+    sandbox: sandbox::Sandbox,
     root: PathBuf,
-    browser_logs: bool,
-    /// Names session directories, as session IDs are too long for unix socket paths.
-    sessions: Arc<AtomicU64>,
 }
 
 impl Launcher for Local {
-    type Spawner = Local;
-    async fn configure(&self, _: &Settings) -> Result<Local> {
-        Ok(self.clone())
+    type Spawner = LocalSpawner;
+    async fn configure(&self, settings: &Settings) -> Result<LocalSpawner> {
+        Ok(LocalSpawner {
+            local: self.clone(),
+            debug: settings
+                .debug
+                .as_ref()
+                .map(egress::DebugTarget::new)
+                .transpose()?
+                .map(Arc::new),
+        })
     }
 }
 
-impl Spawner for Local {
+struct LocalSpawner {
+    local: Local,
+    debug: Option<Arc<egress::DebugTarget>>,
+}
+
+impl Spawner for LocalSpawner {
     type Process = LocalProcess;
     async fn spawn(&self, spawn: Spawn<'_>) -> Result<LocalProcess> {
-        let dir = self
-            .root
-            .join(self.sessions.fetch_add(1, Ordering::Relaxed).to_string());
-        tracing::debug!(session = spawn.session_id, "Browser in {}", dir.display());
-        std::fs::create_dir_all(&dir)?;
-        let socket = dir.join("cdp.sock");
-        let output = || {
-            if self.browser_logs {
-                Stdio::inherit()
-            } else {
-                Stdio::null()
-            }
+        let dir = tempfile::Builder::new()
+            .prefix("s-")
+            .tempdir_in(&self.local.root)?;
+        let cdp_dir = dir.path().join("cdp");
+        std::fs::create_dir(&cdp_dir)?;
+        let socket = cdp_dir.join(sandbox::CDP_SOCKET);
+        let egress_socket = dir.path().join("egress.sock");
+        let listener =
+            UnixListener::bind(&egress_socket).context("Cannot bind browser egress socket")?;
+        let policy = if spawn.rules.is_debug() {
+            egress::Policy::Debug(Arc::clone(
+                self.debug
+                    .as_ref()
+                    .context("No debug listener configured")?,
+            ))
+        } else {
+            egress::Policy::Normal(Arc::clone(spawn.rules))
         };
-        let child = Command::new(&self.lightpanda)
-            .args(lightpanda_args(&socket, spawn.user_agent, spawn.memory_mb))
-            .arg("--ca-cert")
-            .arg(&self.ca_cert)
-            .envs(LIGHTPANDA_ENV)
-            .env("HOME", &dir)
-            .current_dir(&dir)
-            .stdin(Stdio::null())
-            .stdout(output())
-            .stderr(output())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("Cannot start {}", self.lightpanda.display()))?;
+        let child = self.local.sandbox.spawn(&cdp_dir, &egress_socket, &spawn)?;
+        let mut egress = JoinSet::new();
+        egress.spawn(egress::serve(listener, policy, Arc::clone(spawn.log)));
         Ok(LocalProcess {
             child,
-            dir,
+            egress,
+            _dir: dir,
             socket,
-            memory_kb: u64::from(spawn.memory_mb) * 1024,
         })
     }
 }
 
 struct LocalProcess {
     child: Child,
-    dir: PathBuf,
+    egress: JoinSet<Result<()>>,
+    _dir: TempDir,
     socket: PathBuf,
-    memory_kb: u64,
-}
-
-impl LocalProcess {
-    fn rss_kb(&self) -> Option<u64> {
-        let status = std::fs::read_to_string(format!("/proc/{}/status", self.child.id()?)).ok()?;
-        let line = status
-            .lines()
-            .find_map(|line| line.strip_prefix("VmRSS:"))?;
-        line.trim().strip_suffix("kB")?.trim().parse().ok()
-    }
 }
 
 impl Process for LocalProcess {
@@ -251,25 +255,25 @@ impl Process for LocalProcess {
         &self.socket
     }
 
-    // The cloud's cgroup limit, approximated by resident memory.
     async fn ended(&mut self) -> EndReason {
-        let mut check = tokio::time::interval(MEMORY_CHECK);
-        loop {
-            tokio::select! {
-                _ = self.child.wait() => return EndReason::Crashed,
-                _ = check.tick() => {
-                    if self.rss_kb().is_some_and(|rss| rss > self.memory_kb) {
-                        let _ = self.child.kill().await;
-                        return EndReason::Oom;
-                    }
+        tokio::select! {
+            status = self.child.wait() => {
+                if status.ok().and_then(|status| status.code()) == Some(sandbox::MEMORY_EXCEEDED) {
+                    EndReason::Oom
+                } else {
+                    EndReason::Crashed
                 }
+            }
+            result = self.egress.join_next() => {
+                tracing::warn!(?result, "Browser egress stopped");
+                EndReason::Crashed
             }
         }
     }
 
     async fn kill(mut self) {
+        self.egress.shutdown().await;
         let _ = self.child.kill().await;
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

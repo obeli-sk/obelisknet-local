@@ -30,6 +30,9 @@
         rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
         rustPlatform = pkgs.makeRustPlatform { cargo = rustToolchain; rustc = rustToolchain; };
         lightpanda = obelisknet-lightpanda.packages.${system}.lightpanda;
+        browserRuntime = pkgs.closureInfo {
+          rootPaths = [ lightpanda pkgs.glibc pkgs.stdenv.cc.cc.lib ];
+        };
         local = rustPlatform.buildRustPackage {
           pname = "obelisknet-local";
           version = "0.1.0";
@@ -41,6 +44,8 @@
           postInstall = ''
             wrapProgram $out/bin/obelisknet-local \
               --set-default LIGHTPANDA ${lightpanda}/bin/lightpanda \
+              --set-default OBELISKNET_BWRAP ${pkgs.bubblewrap}/bin/bwrap \
+              --set-default OBELISKNET_BROWSER_CLOSURE ${browserRuntime}/store-paths \
               --set-default LIGHTPANDA_CA_CERT ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
           '';
         };
@@ -53,6 +58,8 @@
         devShells.default = pkgs.mkShell {
           packages = [ rustToolchain obelisk.packages.${system}.default lightpanda pkgs.just pkgs.curl ];
           LIGHTPANDA = "${lightpanda}/bin/lightpanda";
+          OBELISKNET_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
+          OBELISKNET_BROWSER_CLOSURE = "${browserRuntime}/store-paths";
           # `nix develop` never sets SSL_CERT_FILE from the shell's definition.
           LIGHTPANDA_CA_CERT = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
         };

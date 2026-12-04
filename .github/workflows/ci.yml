@@ -42,6 +42,16 @@ jobs:
       - name: Build the package
         run: nix build --print-build-logs
 
+      - name: Allow Bubblewrap user namespaces on AppArmor runners
+        run: |
+          restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [[ -r "$restriction" && $(< "$restriction") == 1 ]]; then
+            bwrap=$(nix develop --command printenv OBELISKNET_BWRAP)
+            bwrap=$(readlink -f "$bwrap")
+            printf 'abi <abi/4.0>,\n%s flags=(unconfined) {\n  userns,\n}\n' "$bwrap" |
+              sudo apparmor_parser -r
+          fi
+
       # The example app against a local Obelisk and https://example.com.
       - name: End-to-end
         run: nix develop --command just e2e

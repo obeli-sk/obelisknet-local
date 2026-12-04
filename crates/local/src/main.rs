@@ -14,6 +14,8 @@ struct Cli {
 enum Command {
     /// Serves the `browser` integration of an app.toml, as the cloud does on `BROWSER_URL`.
     Browser(browser::Args),
+    #[command(hide = true)]
+    BrowserSandbox(browser::sandbox::Args),
 }
 
 #[tokio::main]
@@ -25,5 +27,6 @@ async fn main() -> anyhow::Result<()> {
         .init();
     match Cli::parse().command {
         Command::Browser(args) => browser::run(args).await,
+        Command::BrowserSandbox(args) => std::process::exit(browser::sandbox::run(args).await?),
     }
 }

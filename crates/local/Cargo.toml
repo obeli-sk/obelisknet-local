@@ -11,9 +11,15 @@ publish = false
 obelisknet-lightpanda = { path = "../../vendor/obelisknet-lightpanda/service" }
 obelisknet-lightpanda-app-toml = { path = "../../vendor/obelisknet-lightpanda/app-toml" }
 anyhow = "1"
+bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "signal", "time"] }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
