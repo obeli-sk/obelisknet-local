@@ -58,7 +58,9 @@
           default = local;
         };
         devShells.default = pkgs.mkShell {
-          packages = [ rustToolchain obelisk.packages.${system}.default lightpanda pkgs.just pkgs.curl ];
+          packages = [ rustToolchain obelisk.packages.${system}.default lightpanda pkgs.just pkgs.curl ]
+            # scripts/sync-branch-protection.sh
+            ++ [ pkgs.gh pkgs.jq pkgs.yq-go ];
           LIGHTPANDA = "${lightpanda}/bin/lightpanda";
           OBELISKNET_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
           OBELISKNET_BROWSER_CLOSURE = "${browserRuntime}/store-paths";
