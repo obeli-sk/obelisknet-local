@@ -3,8 +3,9 @@
 //! also reported as system events.
 use super::sysevent::{self, Reporter};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, VecDeque},
     sync::{Arc, Mutex},
     time::SystemTime,
@@ -12,6 +13,9 @@ use std::{
 
 /// Entries kept per session; older ones are dropped and counted.
 const MAX_ENTRIES: usize = 500;
+/// Console output has a separate budget so a noisy page cannot evict other diagnostics.
+const MAX_CONSOLE_ENTRIES: usize = 100;
+const MAX_MESSAGE_BYTES: usize = 4096;
 /// Distinct denials kept for the next batch's response.
 const MAX_DENIED: usize = 100;
 /// Longest URL kept; `data:` URLs can be megabytes.
@@ -61,6 +65,20 @@ pub enum Event {
         port: u16,
         denied_by: DeniedBy,
     },
+    PageError {
+        message: String,
+        unhandled_rejection: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        line: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        column: Option<u64>,
+    },
+    Console {
+        level: &'static str,
+        message: String,
+    },
     Batch {
         #[serde(serialize_with = "rfc3339")]
         started_at: SystemTime,
@@ -87,6 +105,7 @@ pub struct Entry {
 #[derive(Default)]
 struct Inner {
     entries: VecDeque<Entry>,
+    console: VecDeque<Entry>,
     next: u64,
     denied_requests: BTreeSet<String>,
     denied_hosts: BTreeSet<String>,
@@ -135,15 +154,75 @@ impl Log {
 
     pub fn push(&self, event: Event) {
         let mut inner = self.inner.lock().expect("log");
-        if inner.entries.len() >= MAX_ENTRIES {
-            inner.entries.pop_front();
-        }
         let seq = inner.next;
         inner.next += 1;
-        inner.entries.push_back(Entry {
+        let (entries, limit) = match event {
+            Event::Console { .. } => (&mut inner.console, MAX_CONSOLE_ENTRIES),
+            _ => (&mut inner.entries, MAX_ENTRIES),
+        };
+        if entries.len() >= limit {
+            entries.pop_front();
+        }
+        entries.push_back(Entry {
             seq,
             at: SystemTime::now(),
             event,
+        });
+    }
+
+    pub(super) fn page_error(&self, details: &Value) {
+        let text = details["text"].as_str().unwrap_or("Uncaught exception");
+        let exception = remote_text(&details["exception"]);
+        let message = exception.as_deref().unwrap_or(text);
+        // Keep the message and expose its source separately from the CDP stack.
+        let message = message.split("\n    at ").next().unwrap_or(message);
+        let secrets = self.secrets.lock().expect("secrets");
+        let url = details["url"]
+            .as_str()
+            .filter(|url| !url.is_empty())
+            .map(|url| {
+                let path = url.split(['?', '#']).next().unwrap_or(url);
+                truncate(&super::steps::scrub_str(path, &secrets))
+            });
+        self.push(Event::PageError {
+            message: bounded_message(message, &secrets),
+            unhandled_rejection: text.starts_with("Uncaught (in promise)"),
+            url,
+            line: details["lineNumber"]
+                .as_u64()
+                .and_then(|n| n.checked_add(1)),
+            column: details["columnNumber"]
+                .as_u64()
+                .and_then(|n| n.checked_add(1)),
+        });
+    }
+
+    pub(super) fn console(&self, params: &Value, verbose: bool) {
+        let level = match params["type"].as_str() {
+            Some("warning" | "warn") => "warn",
+            Some("error") => "error",
+            Some("log") if verbose => "log",
+            Some("info") if verbose => "info",
+            Some("debug") if verbose => "debug",
+            _ => return,
+        };
+        let mut message = String::new();
+        let secrets = self.secrets.lock().expect("secrets");
+        if let Some(args) = params["args"].as_array() {
+            for (index, arg) in args.iter().enumerate() {
+                if index > 0 {
+                    message.push(' ');
+                }
+                let arg = remote_text(arg).unwrap_or(Cow::Borrowed("undefined"));
+                message.push_str(&bounded_message(&arg, &secrets));
+                if message.len() > MAX_MESSAGE_BYTES {
+                    break;
+                }
+            }
+        }
+        self.push(Event::Console {
+            level,
+            message: limit_message(message),
         });
     }
 
@@ -268,15 +347,43 @@ impl Log {
     /// Entries after `after`, and how many older ones were dropped.
     pub fn entries(&self, after: Option<u64>) -> (Vec<Entry>, u64) {
         let inner = self.inner.lock().expect("log");
-        let dropped = inner.entries.front().map_or(inner.next, |first| first.seq);
-        let entries = inner
+        let dropped = inner.next - (inner.entries.len() + inner.console.len()) as u64;
+        let mut entries: Vec<_> = inner
             .entries
             .iter()
+            .chain(&inner.console)
             .filter(|entry| after.is_none_or(|after| entry.seq > after))
             .cloned()
             .collect();
+        entries.sort_unstable_by_key(|entry| entry.seq);
         (entries, dropped)
     }
+}
+
+/// CDP describes objects without requiring another call into the page.
+fn remote_text(remote: &Value) -> Option<Cow<'_, str>> {
+    match remote.get("value") {
+        Some(Value::String(s)) => return Some(Cow::Borrowed(s)),
+        Some(value @ (Value::Null | Value::Bool(_) | Value::Number(_))) => {
+            return Some(Cow::Owned(value.to_string()));
+        }
+        _ => {}
+    }
+    ["unserializableValue", "description", "type"]
+        .into_iter()
+        .find_map(|key| remote[key].as_str().map(Cow::Borrowed))
+}
+
+fn bounded_message(text: &str, secrets: &[String]) -> String {
+    limit_message(super::steps::scrub_str(text, secrets))
+}
+
+fn limit_message(mut message: String) -> String {
+    if message.len() > MAX_MESSAGE_BYTES {
+        message.truncate(message.floor_char_boundary(MAX_MESSAGE_BYTES - '…'.len_utf8()));
+        message.push('…');
+    }
+    message
 }
 
 fn truncate(url: &str) -> String {
@@ -329,6 +436,25 @@ mod tests {
         assert!(value[1].get("denied_by").is_none());
         assert_eq!(value[2]["kind"], "connection_denied");
         assert!(value[2]["at"].as_str().unwrap().ends_with('Z'));
+    }
+
+    #[test]
+    fn console_flood_preserves_other_entries_and_bounds_utf8_messages() {
+        let log = Log::default();
+        log.request("GET", "https://example.org/", None, None);
+        let params = json!({"type": "warning", "args": [{"value": "€".repeat(MAX_MESSAGE_BYTES)}]});
+        for _ in 0..=MAX_CONSOLE_ENTRIES {
+            log.console(&params, false);
+        }
+        let (entries, dropped) = log.entries(None);
+        assert_eq!(dropped, 1);
+        assert_eq!(entries[0].seq, 0);
+        assert_eq!(entries[1].seq, 2);
+        let Event::Console { message, .. } = &entries[1].event else {
+            panic!("expected console")
+        };
+        assert!(message.len() <= MAX_MESSAGE_BYTES && message.ends_with('…'));
+        assert_eq!(log.entries(Some(1)).0.len(), MAX_CONSOLE_ENTRIES);
     }
 
     #[test]

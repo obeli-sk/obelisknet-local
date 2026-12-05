@@ -62,7 +62,11 @@ impl Sender {
 }
 
 impl Client {
-    pub async fn connect(socket: &Path) -> Result<Self> {
+    pub async fn connect(
+        socket: &Path,
+        log: Arc<super::Log>,
+        verbose_console: bool,
+    ) -> Result<Self> {
         let stream = tokio::net::UnixStream::connect(socket)
             .await
             .with_context(|| format!("Cannot connect to {}", socket.display()))?;
@@ -116,10 +120,19 @@ impl Client {
                         params: message["params"].take(),
                         method,
                     };
-                    if event.method == PAUSED {
-                        let _ = paused_sender.send(event);
-                    } else {
-                        let _ = reader_events.send(event);
+                    // Each connection owns one browser session. Record diagnostics as they
+                    // arrive, including while the caller is between step batches.
+                    match event.method.as_str() {
+                        "Runtime.exceptionThrown" => {
+                            log.page_error(&event.params["exceptionDetails"])
+                        }
+                        "Runtime.consoleAPICalled" => log.console(&event.params, verbose_console),
+                        PAUSED => {
+                            let _ = paused_sender.send(event);
+                        }
+                        _ => {
+                            let _ = reader_events.send(event);
+                        }
                     }
                 }
             }

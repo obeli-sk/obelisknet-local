@@ -455,13 +455,8 @@ impl State {
         self.order.lock().expect("order").retain(|open| open != id);
     }
 
-    async fn create(
-        self: &Arc<Self>,
-        execution_id: &str,
-        ttl_s: u32,
-        user_agent: Option<&str>,
-        target: Target,
-    ) -> Result<Arc<Session>> {
+    async fn create(self: &Arc<Self>, opened: Opened<'_>) -> Result<Arc<Session>> {
+        let target = opened.target;
         let debug_port = self.settings.debug.as_ref().map(|debug| debug.port);
         let rules = match target {
             Target::Allowed => intercept::Rules::new(Arc::clone(&self.allowed), false, debug_port),
@@ -489,12 +484,6 @@ impl State {
                 "Too many browser sessions"
             ));
         }
-        let opened = Opened {
-            execution_id,
-            target,
-            ttl_s,
-            user_agent,
-        };
         match self.start(&id, opened, Arc::new(rules)).await {
             Ok(session) => Ok(session),
             Err(error) => {
@@ -534,7 +523,7 @@ impl State {
             .context("Cannot start the browser")?;
         let socket = process.cdp_socket().to_owned();
         let opened_page = async {
-            let client = connect(&socket).await?;
+            let client = connect(&socket, &log, opened.verbose_console).await?;
             steps::Page::open(client, rules, Arc::clone(&log)).await
         };
         let page = match opened_page.await {
@@ -599,6 +588,7 @@ struct Opened<'a> {
     target: Target,
     ttl_s: u32,
     user_agent: Option<&'a str>,
+    verbose_console: bool,
 }
 
 fn uuid() -> Result<String> {
@@ -609,10 +599,10 @@ fn uuid() -> Result<String> {
 }
 
 /// Connects once the browser listens, within [`STARTUP`].
-async fn connect(socket: &Path) -> Result<cdp::Client> {
+async fn connect(socket: &Path, log: &Arc<Log>, verbose_console: bool) -> Result<cdp::Client> {
     let deadline = tokio::time::Instant::now() + STARTUP;
     loop {
-        match cdp::Client::connect(socket).await {
+        match cdp::Client::connect(socket, Arc::clone(log), verbose_console).await {
             Ok(client) => return Ok(client),
             Err(error) if tokio::time::Instant::now() >= deadline => {
                 return Err(error.context("Browser did not start"));
@@ -696,6 +686,8 @@ async fn body<T: for<'de> Deserialize<'de> + Default>(request: Request<Incoming>
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct CreateRequest {
+    #[serde(default)]
+    verbose_console: bool,
     ttl_s: Option<u32>,
     user_agent: Option<String>,
     #[serde(default)]
@@ -826,12 +818,13 @@ async fn create(state: &Arc<State>, caller: String, request: Request<Incoming>) 
         );
     }
     match state
-        .create(
-            &caller,
+        .create(Opened {
+            execution_id: &caller,
             ttl_s,
-            request.user_agent.as_deref(),
-            request.target,
-        )
+            user_agent: request.user_agent.as_deref(),
+            target: request.target,
+            verbose_console: request.verbose_console,
+        })
         .await
     {
         Ok(session) => reply(
@@ -1028,6 +1021,15 @@ mod tests {
     const FORM: &str = r#"<!doctype html><title>Sign in</title>
 <link rel=stylesheet href="https://denied.invalid/style.css">
 <style>.hidden { display: none }</style>
+<script>
+console.info('info on load');
+console.log('log on load');
+console.debug('debug on load');
+console.warn('on load', 42);
+console.error('error on load');
+throw new Error('page script failed');
+</script>
+<script>Promise.reject(new Error('page promise rejected'))</script>
 <h1>Sign in</h1>
 <form action="/done" method="get">
 <label for=user>User</label><input id=user name=user>
@@ -1418,6 +1420,37 @@ setTimeout(() => document.forms[0].submit(), 200);
         assert_eq!(open["state"], "open");
         assert_eq!(open["dropped"], 0);
         let entries = open["entries"].as_array().unwrap();
+        let page_error = |message: &str| {
+            entries
+                .iter()
+                .find(|e| e["kind"] == "page_error" && e["message"] == message)
+                .unwrap()
+        };
+        let exception = page_error("Error: page script failed");
+        assert_eq!(exception["unhandled_rejection"], false);
+        assert_eq!(exception["url"], format!("http://localhost:{port}/"));
+        assert!(exception["line"].as_u64().unwrap() > 0);
+        assert!(exception["column"].as_u64().unwrap() > 0);
+        assert_eq!(
+            page_error("Error: page promise rejected")["unhandled_rejection"],
+            true
+        );
+        let consoles: Vec<_> = entries.iter().filter(|e| e["kind"] == "console").collect();
+        assert!(
+            consoles
+                .iter()
+                .any(|e| e["level"] == "warn" && e["message"] == "on load 42")
+        );
+        assert!(
+            consoles
+                .iter()
+                .any(|e| e["level"] == "error" && e["message"] == "error on load")
+        );
+        assert!(
+            consoles
+                .iter()
+                .all(|e| e["level"] == "warn" || e["level"] == "error")
+        );
         let find = |kind: &str, url: &str| {
             entries
                 .iter()
@@ -1489,6 +1522,30 @@ setTimeout(() => document.forms[0].submit(), 200);
                 .len(),
             1
         );
+        let scheduled = steps(&client, &base, id, json!([
+            {"op":"evaluate","expression":"setTimeout(() => console.warn('timer hun&ter 22'), 150); 'scheduled'"},
+            {"op":"evaluate","expression":"throw new Error('step exception')"}
+        ])).await;
+        assert_eq!(
+            scheduled["results"],
+            json!([
+                {"op":"evaluate","value":"scheduled"},
+                {"op":"evaluate","error":"Error: step exception"}
+            ])
+        );
+        let last = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let updates = log(Some(last)).await;
+                let entries = updates["entries"].as_array().unwrap();
+                if let Some(timer) = entries.iter().find(|e| e["message"] == "timer [REDACTED]") {
+                    assert_eq!(timer["level"], "warn");
+                    return entries.last().unwrap()["seq"].as_u64().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("timer should reach the log between batches");
         let bad = client
             .get(format!("{base}/{id}/log?after=x"))
             .send()
@@ -1526,7 +1583,7 @@ setTimeout(() => document.forms[0].submit(), 200);
         assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
         let debug: Value = client
             .post(&base)
-            .json(&json!({"target": "debug"}))
+            .json(&json!({"target": "debug", "verbose_console": true}))
             .send()
             .await
             .unwrap()
@@ -1549,6 +1606,26 @@ setTimeout(() => document.forms[0].submit(), 200);
         .await;
         eprintln!("{batch:#}");
         assert_eq!(batch["results"][1]["value"], "Sign in");
+        let debug_log = client
+            .get(format!("{base}/{debug_id}/log"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        for level in ["info", "log", "debug"] {
+            assert!(
+                debug_log["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["kind"] == "console"
+                        && e["level"] == level
+                        && e["message"] == format!("{level} on load")),
+                "{debug_log}"
+            );
+        }
         // The debug entry allows the page's own POST, not other debug paths; nothing elsewhere.
         let reached = debug_served.lock().unwrap().clone();
         assert!(reached.contains(&"/blocked".to_owned()), "{reached:?}");
