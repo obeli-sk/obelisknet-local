@@ -1,20 +1,18 @@
-use anyhow::{Context as _, Result, bail, ensure};
+//! Lightpanda in rootless Bubblewrap, with no network but the session's egress socket.
+use super::process::{CDP_SOCKET, executable, relay, started};
+use anyhow::{Context as _, Result, ensure};
 use obelisknet_lightpanda::{LIGHTPANDA_ENV, Spawn, lightpanda_args};
 use std::{
-    collections::VecDeque,
     ffi::OsString,
-    io::Write as _,
     net::Ipv4Addr,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt as _, BufReader},
     net::{TcpListener, UnixStream},
-    process::{Child, ChildStderr, Command},
-    task::{JoinHandle, JoinSet},
-    time::Instant,
+    process::{Child, Command},
+    task::JoinSet,
 };
 
 const HELPER: &str = "/bin/browser-sandbox";
@@ -22,13 +20,9 @@ const BROWSER: &str = "/bin/lightpanda";
 const CA_CERT: &str = "/run/ca-bundle.crt";
 const EGRESS_SOCKET: &str = "/run/egress.sock";
 const CDP_DIR: &str = "/run/cdp";
-pub const CDP_SOCKET: &str = "cdp.sock";
 const PROXY_PORT: u16 = 3128;
 const MEMORY_CHECK: Duration = Duration::from_millis(250);
-pub const MEMORY_EXCEEDED: i32 = 125;
-// Matches the service's own wait for the CDP socket.
-const STARTUP: Duration = Duration::from_secs(15);
-const STDERR_TAIL: usize = 20;
+const MEMORY_EXCEEDED: i32 = 125;
 
 #[derive(Clone)]
 pub struct Sandbox {
@@ -129,69 +123,18 @@ impl Sandbox {
         let mut child = command
             .spawn()
             .with_context(|| format!("Cannot start Bubblewrap at {}", self.bwrap.display()))?;
-        let stderr = tokio::spawn(relay(child.stderr.take().context("No Bubblewrap stderr")?));
-        started(&mut child, stderr, cdp_socket).await?;
+        let stderr = tokio::spawn(relay(
+            child.stderr.take().context("No Bubblewrap stderr")?,
+            true,
+        ));
+        started(&mut child, stderr, cdp_socket, "Bubblewrap").await?;
         Ok(child)
     }
 }
 
-/// Fails with the sandbox's stderr if it exits before the browser creates its CDP socket.
-async fn started(child: &mut Child, stderr: JoinHandle<Vec<String>>, socket: &Path) -> Result<()> {
-    let deadline = Instant::now() + STARTUP;
-    while !socket.exists() && Instant::now() < deadline {
-        if let Some(status) = child.try_wait()? {
-            let tail = tokio::time::timeout(Duration::from_secs(1), stderr)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default();
-            if tail.is_empty() {
-                bail!("Bubblewrap ended before the browser started ({status})");
-            }
-            bail!(
-                "Bubblewrap ended before the browser started ({status}):\n{}",
-                tail.join("\n")
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    Ok(())
-}
-
-/// Copies the sandbox's stderr to ours, returning its last lines at EOF.
-async fn relay(stderr: ChildStderr) -> Vec<String> {
-    let mut reader = BufReader::new(stderr);
-    let mut tail = VecDeque::with_capacity(STDERR_TAIL);
-    let mut line = Vec::new();
-    while reader
-        .read_until(b'\n', &mut line)
-        .await
-        .is_ok_and(|read| read > 0)
-    {
-        let _ = std::io::stderr().write_all(&line);
-        if tail.len() == STDERR_TAIL {
-            tail.pop_front();
-        }
-        tail.push_back(String::from_utf8_lossy(&line).trim_end().to_owned());
-        line.clear();
-    }
-    tail.into()
-}
-
-fn executable(path: &Path) -> Result<PathBuf> {
-    // Resolve bare names before clearing the environment used for exec.
-    let search = std::env::var_os("PATH").unwrap_or_default();
-    let resolved = if path.components().count() == 1 {
-        std::env::split_paths(&search)
-            .map(|dir| dir.join(path))
-            .find(|candidate| candidate.is_file())
-            .with_context(|| format!("Cannot find {} on PATH", path.display()))?
-    } else {
-        path.to_owned()
-    };
-    resolved
-        .canonicalize()
-        .with_context(|| format!("Cannot find {}", resolved.display()))
+/// Whether the sandbox exited because the browser exceeded its memory limit.
+pub fn exited_over_memory(status: std::process::ExitStatus) -> bool {
+    status.code() == Some(MEMORY_EXCEEDED)
 }
 
 #[derive(clap::Args)]
@@ -231,7 +174,7 @@ pub async fn run(args: Args) -> Result<i32> {
         tokio::select! {
             status = child.wait() => return Ok(i32::from(!status?.success())),
             _ = check.tick() => {
-                if rss_kb(pid).is_some_and(|rss| rss > u64::from(args.memory_mb) * 1024) {
+                if super::process::rss_kb(pid).is_some_and(|rss| rss > u64::from(args.memory_mb) * 1024) {
                     child.kill().await?;
                     return Ok(MEMORY_EXCEEDED);
                 }
@@ -246,12 +189,4 @@ pub async fn run(args: Args) -> Result<i32> {
             _ = connections.join_next(), if !connections.is_empty() => {}
         }
     }
-}
-
-fn rss_kb(pid: u32) -> Option<u64> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let line = status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))?;
-    line.trim().strip_suffix("kB")?.trim().parse().ok()
 }

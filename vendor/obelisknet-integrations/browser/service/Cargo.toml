@@ -11,6 +11,7 @@ publish = false
 obelisknet-lightpanda-policy = { path = "../policy" }
 anyhow = "1"
 bytes = "1"
+getrandom = "0.3"
 futures-util = { version = "0.3.31", default-features = false, features = ["sink"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }

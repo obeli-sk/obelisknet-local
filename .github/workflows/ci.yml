@@ -45,6 +45,10 @@ jobs:
       - name: Build the package
         run: nix build --print-build-logs
 
+      # Before user namespaces are allowed, as on a stock Ubuntu.
+      - name: End-to-end, unsandboxed
+        run: OBELISKNET_BROWSER_UNSANDBOXED=true nix develop --command just e2e
+
       - name: Allow Bubblewrap user namespaces on AppArmor runners
         run: |
           restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
@@ -58,3 +62,52 @@ jobs:
       # The example app against a local Obelisk and https://example.com.
       - name: End-to-end
         run: nix develop --command just e2e
+
+  # The Seatbelt sandbox and Lightpanda's macOS release.
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: nixbuild/nix-quick-install-action@v34
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          nix_conf: |
+            extra-substituters = https://obeli-sk.cachix.org
+            extra-trusted-public-keys = obeli-sk.cachix.org-1:31iM9GWSEhAXvvuTWQ7CvAcwvgRzsuJ9yJghywSd3Jw=
+
+      - name: Clippy
+        run: nix develop --command cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: nix develop --command cargo test --locked --workspace
+
+      - name: Build the package
+        run: nix build --print-build-logs
+
+      - name: End-to-end
+        run: nix develop --command just e2e
+
+      # Also when Seatbelt failed, to tell its failures from Lightpanda's.
+      - name: End-to-end, unsandboxed
+        if: ${{ !cancelled() }}
+        run: OBELISKNET_BROWSER_UNSANDBOXED=true nix develop --command just e2e
+
+      # Obelisk's JS components on Boa instead of V8.
+      - name: End-to-end on Boa
+        if: ${{ !cancelled() }}
+        run: OBELISK_JS_RUNTIME=boa-wasm nix develop --command just e2e
+
+      - name: Crash reports
+        if: ${{ failure() }}
+        run: |
+          # ReportCrash writes them a few seconds after the crash.
+          sleep 15
+          for report in ~/Library/Logs/DiagnosticReports/*.ips /Library/Logs/DiagnosticReports/*.ips; do
+            [[ -f "$report" ]] || continue
+            echo "== $report"
+            head -c 300000 "$report"
+            echo
+          done

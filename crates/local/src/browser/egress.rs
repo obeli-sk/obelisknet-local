@@ -1,4 +1,5 @@
-//! Proxies browser requests from a session's Unix socket in the host network namespace.
+//! Proxies browser requests from a session's socket: a Unix socket into the Bubblewrap sandbox,
+//! or a loopback port that only the session's Seatbelt sandbox may reach.
 use anyhow::{Context as _, Result, bail, ensure};
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Empty, combinators::BoxBody};
@@ -12,7 +13,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::{TcpStream, UnixListener, UnixStream},
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, TcpStream, UnixListener},
     sync::mpsc,
     task::JoinSet,
     time::timeout,
@@ -27,13 +29,33 @@ struct Proxy {
     log: Arc<Log>,
 }
 
-pub async fn serve(listener: UnixListener, rules: Arc<Rules>, log: Arc<Log>) -> Result<()> {
+/// A session's listening socket.
+pub trait Listener {
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+    fn accept(&self) -> impl Future<Output = std::io::Result<Self::Stream>> + Send;
+}
+
+impl Listener for UnixListener {
+    type Stream = tokio::net::UnixStream;
+    async fn accept(&self) -> std::io::Result<Self::Stream> {
+        Ok(UnixListener::accept(self).await?.0)
+    }
+}
+
+impl Listener for TcpListener {
+    type Stream = TcpStream;
+    async fn accept(&self) -> std::io::Result<Self::Stream> {
+        Ok(TcpListener::accept(self).await?.0)
+    }
+}
+
+pub async fn serve(listener: impl Listener, rules: Arc<Rules>, log: Arc<Log>) -> Result<()> {
     let proxy = Arc::new(Proxy { rules, log });
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
-                let (stream, _) = accepted?;
+                let stream = accepted?;
                 connections.spawn(Arc::clone(&proxy).connection(stream));
             }
             _ = connections.join_next(), if !connections.is_empty() => {}
@@ -45,7 +67,10 @@ type Tunnel = (hyper::upgrade::OnUpgrade, TcpStream);
 type Reply = Response<BoxBody<Bytes, hyper::Error>>;
 
 impl Proxy {
-    async fn connection(self: Arc<Self>, stream: UnixStream) {
+    async fn connection(
+        self: Arc<Self>,
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    ) {
         let (tunnel, mut upgraded) = mpsc::channel::<Tunnel>(1);
         let service = service_fn(|request| async {
             let reply = self.handle(request, &tunnel).await;
