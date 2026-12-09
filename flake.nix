@@ -40,6 +40,8 @@
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "-p" "obelisknet-local" ];
           doCheck = false;
+          # The SQL service bundles SQLite; nixpkgs' cargo hook would link the system library.
+          preBuild = "export LIBSQLITE3_SYS_USE_PKG_CONFIG=0";
           # Reported by `obelisknet-local --version`.
           OBELISKNET_LOCAL_GIT_SHA = self.shortRev or self.dirtyShortRev or "";
           nativeBuildInputs = [ pkgs.makeWrapper ];
