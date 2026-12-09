@@ -94,3 +94,20 @@ jobs:
       - name: End-to-end, unsandboxed
         if: ${{ !cancelled() }}
         run: OBELISKNET_BROWSER_UNSANDBOXED=true nix develop --command just e2e
+
+      # Obelisk's JS components on Boa instead of V8.
+      - name: End-to-end on Boa
+        if: ${{ !cancelled() }}
+        run: OBELISK_JS_RUNTIME=boa-wasm nix develop --command just e2e
+
+      - name: Crash reports
+        if: ${{ failure() }}
+        run: |
+          # ReportCrash writes them a few seconds after the crash.
+          sleep 15
+          for report in ~/Library/Logs/DiagnosticReports/*.ips /Library/Logs/DiagnosticReports/*.ips; do
+            [[ -f "$report" ]] || continue
+            echo "== $report"
+            head -c 300000 "$report"
+            echo
+          done
