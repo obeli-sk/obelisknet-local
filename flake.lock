@@ -59,7 +59,7 @@
         "type": "github"
       }
     },
-    "obelisknet-lightpanda": {
+    "obelisknet-integrations": {
       "inputs": {
         "flake-utils": [
           "flake-utils"
@@ -75,13 +75,13 @@
         "lastModified": 1796469005,
         "narHash": "sha256-3zPKod4cOmtvIm1o+1O91ZPSunJojIOJvjDpg2lFDSI=",
         "owner": "obeli-sk",
-        "repo": "obelisknet-lightpanda",
+        "repo": "obelisknet-integrations",
         "rev": "b27c962e19ac2346063fd9f8d1c1203b2a67a2ff",
         "type": "github"
       },
       "original": {
         "owner": "obeli-sk",
-        "repo": "obelisknet-lightpanda",
+        "repo": "obelisknet-integrations",
         "type": "github"
       }
     },
@@ -90,7 +90,7 @@
         "flake-utils": "flake-utils",
         "nixpkgs": "nixpkgs",
         "obelisk": "obelisk",
-        "obelisknet-lightpanda": "obelisknet-lightpanda",
+        "obelisknet-integrations": "obelisknet-integrations",
         "rust-overlay": "rust-overlay_2"
       }
     },

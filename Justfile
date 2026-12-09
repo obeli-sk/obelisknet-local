@@ -13,7 +13,7 @@ e2e:
 	./scripts/e2e.sh
 
 vendor:
-	./scripts/update-lightpanda.sh
+	./scripts/update-integrations.sh
 
 vendor-check:
-	./scripts/update-lightpanda.sh --check
+	./scripts/update-integrations.sh --check

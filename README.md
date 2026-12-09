@@ -7,7 +7,7 @@ unchanged on a laptop: the `browser` and `sql` integrations.
 
 `obelisknet-local browser --app app.toml --server-config server.toml` reads the app's
 `[cloud.integrations.<name>]` table with `type = "browser"` and serves the same session API as the cloud on `http://127.0.0.1:9195`. It is
-the cloud's service from [obelisknet-lightpanda](https://github.com/obeli-sk/obelisknet-lightpanda)
+the cloud's service from [obelisknet-integrations](https://github.com/obeli-sk/obelisknet-integrations)
 with the same Lightpanda release, so steps, request interception, session logs and denial system
 events behave the same. Both files are re-read when they change; a change ends open sessions, as
 the cloud's restart does.
@@ -62,7 +62,7 @@ session memory into `cloud.memory`.
 `obelisknet-local sql --app app.toml` serves the app's `[cloud.integrations.<name>]` table with
 `type = "sql"` on `http://127.0.0.1:9198`: Hrana over HTTP (`POST /v2/pipeline`), the protocol of
 libSQL clients, from a SQLite file. It is the cloud's service from
-[obelisknet-sql](https://github.com/obeli-sk/obelisknet-sql), including the Studio at
+[obelisknet-integrations](https://github.com/obeli-sk/obelisknet-integrations), including the Studio at
 `http://127.0.0.1:9198/studio/`. Batons are refused, so transactions are `batch` requests.
 
 The file defaults to `apps/<app_name>/sql/app.sqlite` in Obelisk's data directory
@@ -90,16 +90,15 @@ just e2e       # Both, with checks.
 
 ## Updating the vendored crates
 
-The crates are vendored from the `obelisknet-lightpanda` flake input, so one lock entry pins both
+The crates are vendored from the `obelisknet-integrations` flake input, so one lock entry pins
 the crates and the Lightpanda binary:
 
 ```sh
-nix flake update obelisknet-lightpanda
+nix flake update obelisknet-integrations
 just vendor
 ```
 
-`scripts/update-sql.sh` vendors `obelisknet-sql` the same way, from its flake input or from a
-checkout passed as an argument.
+`scripts/update-integrations.sh SOURCE` vendors from a checkout instead.
 
 ## License
 

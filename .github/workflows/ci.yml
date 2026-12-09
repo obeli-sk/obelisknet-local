@@ -30,7 +30,7 @@ jobs:
       - name: Check dev-deps.txt
         run: nix develop --command ./scripts/dev-deps.sh && git diff --exit-code -- dev-deps.txt
 
-      - name: Check vendored obelisknet-lightpanda
+      - name: Check vendored obelisknet-integrations
         run: nix develop --command just vendor-check
 
       - name: Format

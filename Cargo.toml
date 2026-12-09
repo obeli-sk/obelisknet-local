@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/local", "vendor/obelisknet-lightpanda/*", "vendor/obelisknet-sql/*"]
+members = ["crates/local", "vendor/obelisknet-integrations/*/*"]
 
 # The vendored crates inherit these.
 [workspace.package]
