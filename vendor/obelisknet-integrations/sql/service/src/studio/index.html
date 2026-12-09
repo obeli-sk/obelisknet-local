@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SQL Studio</title>
+<link rel="stylesheet" href="studio.css">
+<script type="module" src="studio.js"></script>
+</head>
+<body>
+<header>
+  <strong>SQL Studio</strong>
+  <nav>
+    <button data-view="tables" class="active">Tables</button>
+    <button data-view="console">Console</button>
+    <button data-view="migrations">Migrations</button>
+  </nav>
+  <span id="access"></span>
+  <button id="signout" hidden>Forget token</button>
+</header>
+<main>
+  <section id="login" hidden>
+    <form id="login-form">
+      <p>This database needs an API token with <code>read</code> or <code>write</code> permission.</p>
+      <input id="token" type="password" placeholder="obk_..." autocomplete="off" required>
+      <button>Open</button>
+      <p class="error" id="login-error"></p>
+    </form>
+  </section>
+  <section id="tables" class="view">
+    <aside id="schema"></aside>
+    <div id="table">
+      <p class="hint">Pick a table.</p>
+    </div>
+  </section>
+  <section id="console" class="view" hidden>
+    <textarea id="sql" spellcheck="false" placeholder="SELECT * FROM sqlite_schema"></textarea>
+    <div class="bar"><button id="run">Run</button><span class="hint">Ctrl+Enter runs one statement per request.</span></div>
+    <div id="console-result"></div>
+  </section>
+  <section id="migrations" class="view" hidden></section>
+</main>
+<dialog id="editor">
+  <form method="dialog" id="editor-form">
+    <h3 id="editor-title"></h3>
+    <div id="editor-fields"></div>
+    <p class="error" id="editor-error"></p>
+    <div class="bar">
+      <button value="save" id="editor-save">Save</button>
+      <button value="delete" id="editor-delete" class="danger">Delete</button>
+      <button value="cancel" formnovalidate>Cancel</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>

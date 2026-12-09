@@ -13,9 +13,9 @@
         flake-utils.follows = "flake-utils";
       };
     };
-    # Also the source of vendor/obelisknet-lightpanda, see scripts/update-lightpanda.sh.
-    obelisknet-lightpanda = {
-      url = "github:obeli-sk/obelisknet-lightpanda";
+    # Also the source of vendor/obelisknet-integrations, see scripts/update-integrations.sh.
+    obelisknet-integrations = {
+      url = "github:obeli-sk/obelisknet-integrations";
       inputs = {
         nixpkgs.follows = "nixpkgs";
         flake-utils.follows = "flake-utils";
@@ -23,13 +23,13 @@
       };
     };
   };
-  outputs = { self, nixpkgs, flake-utils, rust-overlay, obelisk, obelisknet-lightpanda }:
+  outputs = { self, nixpkgs, flake-utils, rust-overlay, obelisk, obelisknet-integrations }:
     flake-utils.lib.eachSystem [ "x86_64-linux" ] (system:
       let
         pkgs = import nixpkgs { inherit system; overlays = [ (import rust-overlay) ]; };
         rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
         rustPlatform = pkgs.makeRustPlatform { cargo = rustToolchain; rustc = rustToolchain; };
-        lightpanda = obelisknet-lightpanda.packages.${system}.lightpanda;
+        lightpanda = obelisknet-integrations.packages.${system}.lightpanda;
         browserRuntime = pkgs.closureInfo {
           rootPaths = [ lightpanda pkgs.glibc pkgs.stdenv.cc.cc.lib ];
         };
@@ -40,6 +40,8 @@
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "-p" "obelisknet-local" ];
           doCheck = false;
+          # The SQL service bundles SQLite; nixpkgs' cargo hook would link the system library.
+          preBuild = "export LIBSQLITE3_SYS_USE_PKG_CONFIG=0";
           # Reported by `obelisknet-local --version`.
           OBELISKNET_LOCAL_GIT_SHA = self.shortRev or self.dirtyShortRev or "";
           nativeBuildInputs = [ pkgs.makeWrapper ];

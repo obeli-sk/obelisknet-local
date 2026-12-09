@@ -1,5 +1,6 @@
 //! Obelisk cloud integrations for a local Obelisk server, so an app that uses them runs unchanged.
 mod browser;
+mod sql;
 
 use clap::{Parser, Subcommand};
 
@@ -30,6 +31,9 @@ enum Command {
     Browser(browser::Args),
     #[command(hide = true)]
     BrowserSandbox(browser::sandbox::Args),
+    /// Serves the `sql` integration of an app.toml from a local SQLite file, as the cloud does on
+    /// its `DATABASE_URL`.
+    Sql(sql::Args),
 }
 
 #[tokio::main]
@@ -42,5 +46,6 @@ async fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Browser(args) => browser::run(args).await,
         Command::BrowserSandbox(args) => std::process::exit(browser::sandbox::run(args).await?),
+        Command::Sql(args) => sql::run(args).await,
     }
 }
