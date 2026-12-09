@@ -132,11 +132,6 @@ impl Sandbox {
     }
 }
 
-/// The helper inside the sandbox enforces the memory limit, exiting with [`MEMORY_EXCEEDED`].
-pub async fn memory_exceeded(_pid: Option<u32>, _memory_mb: u32) {
-    std::future::pending().await
-}
-
 /// Whether the sandbox exited because the browser exceeded its memory limit.
 pub fn exited_over_memory(status: std::process::ExitStatus) -> bool {
     status.code() == Some(MEMORY_EXCEEDED)
@@ -179,7 +174,7 @@ pub async fn run(args: Args) -> Result<i32> {
         tokio::select! {
             status = child.wait() => return Ok(i32::from(!status?.success())),
             _ = check.tick() => {
-                if rss_kb(pid).is_some_and(|rss| rss > u64::from(args.memory_mb) * 1024) {
+                if super::process::rss_kb(pid).is_some_and(|rss| rss > u64::from(args.memory_mb) * 1024) {
                     child.kill().await?;
                     return Ok(MEMORY_EXCEEDED);
                 }
@@ -194,12 +189,4 @@ pub async fn run(args: Args) -> Result<i32> {
             _ = connections.join_next(), if !connections.is_empty() => {}
         }
     }
-}
-
-fn rss_kb(pid: u32) -> Option<u64> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let line = status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))?;
-    line.trim().strip_suffix("kB")?.trim().parse().ok()
 }

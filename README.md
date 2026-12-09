@@ -55,6 +55,13 @@ Each session's Lightpanda starts with a clean environment in a sandbox:
   directory and cannot read the user's home directory. The proxy port is not authenticated, so
   other local processes could also send requests through it, under the same rules.
 
+Where neither sandbox can run, pass `--unsandboxed` or set `OBELISKNET_BROWSER_UNSANDBOXED=true`.
+Lightpanda then runs directly, still with a clean environment and its session's proxy on a loopback
+port. Lightpanda has no sandbox of its own, so a compromised browser could connect around the
+proxy, ignoring `allowed_host`, and read anything your user can. Ubuntu 24.04 and later restrict
+unprivileged user namespaces with AppArmor. Instead of running unsandboxed there, allow them for
+Bubblewrap with a profile like the one in `.github/workflows/ci.yml`.
+
 Each session reaches the network through its own proxy. Normal sessions can reach allowed
 public destinations. Debug sessions can reach only the configured `127.0.0.1` debug listener,
 and the proxy checks its allowed methods and paths. CDP interception checks HTTPS methods and

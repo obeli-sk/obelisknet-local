@@ -45,6 +45,10 @@ jobs:
       - name: Build the package
         run: nix build --print-build-logs
 
+      # Before user namespaces are allowed, as on a stock Ubuntu.
+      - name: End-to-end, unsandboxed
+        run: OBELISKNET_BROWSER_UNSANDBOXED=true nix develop --command just e2e
+
       - name: Allow Bubblewrap user namespaces on AppArmor runners
         run: |
           restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
@@ -85,3 +89,8 @@ jobs:
 
       - name: End-to-end
         run: nix develop --command just e2e
+
+      # Also when Seatbelt failed, to tell its failures from Lightpanda's.
+      - name: End-to-end, unsandboxed
+        if: ${{ !cancelled() }}
+        run: OBELISKNET_BROWSER_UNSANDBOXED=true nix develop --command just e2e

@@ -1,11 +1,12 @@
 //! The browser integration with a sandbox and per-session egress proxy: rootless Bubblewrap on
-//! Linux, Seatbelt on macOS.
+//! Linux, Seatbelt on macOS, or no sandbox with `--unsandboxed`.
 mod egress;
 mod process;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
 #[cfg(target_os = "macos")]
 mod seatbelt;
+mod unsandboxed;
 #[cfg(target_os = "macos")]
 use seatbelt as sandbox;
 
@@ -66,6 +67,17 @@ pub struct Args {
     /// Passes Lightpanda's own output through.
     #[arg(long)]
     browser_logs: bool,
+    /// Runs Lightpanda without a sandbox, where Bubblewrap or Seatbelt cannot run. A compromised
+    /// browser could then bypass its proxy and the allowed_host rules, and read your files.
+    #[arg(
+        long,
+        env = "OBELISKNET_BROWSER_UNSANDBOXED",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        default_value_t = false,
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    unsandboxed: bool,
 }
 
 pub async fn run(args: Args) -> Result<()> {
@@ -81,19 +93,22 @@ pub async fn run(args: Args) -> Result<()> {
         .prefix("obk-")
         .tempdir_in(runtime)
         .context("Cannot create a private browser runtime directory")?;
-    #[cfg(target_os = "linux")]
-    let sandbox = sandbox::Sandbox::new(
-        &args.bwrap,
-        &args.lightpanda,
-        &ca_cert,
-        args.runtime_closure.as_deref(),
-        args.browser_logs,
-    )?;
-    #[cfg(target_os = "macos")]
-    let sandbox = sandbox::Sandbox::new(&args.lightpanda, &ca_cert, args.browser_logs)?;
+    let launch = if args.unsandboxed {
+        tracing::warn!(
+            "Lightpanda runs without a sandbox: a compromised browser could bypass the \
+             allowed_host rules and read your files"
+        );
+        Launch::Unsandboxed(unsandboxed::Unsandboxed::new(
+            &args.lightpanda,
+            &ca_cert,
+            args.browser_logs,
+        )?)
+    } else {
+        Launch::Sandboxed(sandbox(&args, &ca_cert).context(UNSANDBOXED_HINT)?)
+    };
     let service = Service::new(
         Local {
-            sandbox,
+            launch,
             // Seatbelt matches resolved paths, such as /private/tmp for /tmp on macOS.
             root: root.path().canonicalize()?,
         },
@@ -106,6 +121,25 @@ pub async fn run(args: Args) -> Result<()> {
     let served = watch(&args, &service).await;
     let _ = service.configure(None).await;
     served
+}
+
+const UNSANDBOXED_HINT: &str = "Cannot sandbox the browser; see the Browser section of \
+    obelisknet-local's README, or pass --unsandboxed to run it without one";
+
+#[cfg(target_os = "linux")]
+fn sandbox(args: &Args, ca_cert: &Path) -> Result<sandbox::Sandbox> {
+    sandbox::Sandbox::new(
+        &args.bwrap,
+        &args.lightpanda,
+        ca_cert,
+        args.runtime_closure.as_deref(),
+        args.browser_logs,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn sandbox(args: &Args, ca_cert: &Path) -> Result<sandbox::Sandbox> {
+    sandbox::Sandbox::new(&args.lightpanda, ca_cert, args.browser_logs)
 }
 
 /// Applies app.toml and server.toml until interrupted; a broken edit keeps the previous
@@ -200,8 +234,14 @@ fn debug_port(server_toml: Option<&str>) -> Result<Option<u16>> {
 }
 
 #[derive(Clone)]
+enum Launch {
+    Sandboxed(sandbox::Sandbox),
+    Unsandboxed(unsandboxed::Unsandboxed),
+}
+
+#[derive(Clone)]
 struct Local {
-    sandbox: sandbox::Sandbox,
+    launch: Launch,
     root: PathBuf,
 }
 
@@ -222,43 +262,23 @@ impl Spawner for Local {
         std::fs::create_dir(&cdp_dir)?;
         let socket = cdp_dir.join(CDP_SOCKET);
         let mut egress = JoinSet::new();
-        #[cfg(target_os = "linux")]
-        let child = {
-            let egress_socket = dir.path().join("egress.sock");
-            let listener = tokio::net::UnixListener::bind(&egress_socket)
-                .context("Cannot bind browser egress socket")?;
-            let child = self
-                .sandbox
-                .spawn(&cdp_dir, &socket, &egress_socket, &spawn)
-                .await?;
-            egress.spawn(egress::serve(
-                listener,
-                Arc::clone(spawn.rules),
-                Arc::clone(spawn.log),
-            ));
-            child
-        };
-        #[cfg(target_os = "macos")]
-        let child = {
-            // The profile lets the browser reach this port only.
-            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        let sandboxed = matches!(self.launch, Launch::Sandboxed(_));
+        let child = match &self.launch {
+            Launch::Sandboxed(sandbox) => self
+                .spawn_sandboxed(sandbox, dir.path(), &socket, &spawn, &mut egress)
                 .await
-                .context("Cannot bind browser egress port")?;
-            let port = listener.local_addr()?.port();
-            let child = self
-                .sandbox
-                .spawn(dir.path(), &socket, port, &spawn)
-                .await?;
-            egress.spawn(egress::serve(
-                listener,
-                Arc::clone(spawn.rules),
-                Arc::clone(spawn.log),
-            ));
-            child
+                .context(UNSANDBOXED_HINT)?,
+            Launch::Unsandboxed(browser) => {
+                let (listener, port) = egress_port().await?;
+                let child = browser.spawn(dir.path(), &socket, port, &spawn).await?;
+                serve_egress(&mut egress, listener, &spawn);
+                child
+            }
         };
         Ok(LocalProcess {
             pid: child.id(),
             child,
+            sandboxed,
             egress,
             memory_mb: spawn.memory_mb,
             _dir: dir,
@@ -267,9 +287,72 @@ impl Spawner for Local {
     }
 }
 
+impl Local {
+    #[cfg(target_os = "linux")]
+    async fn spawn_sandboxed(
+        &self,
+        sandbox: &sandbox::Sandbox,
+        dir: &Path,
+        socket: &Path,
+        spawn: &Spawn<'_>,
+        egress: &mut JoinSet<Result<()>>,
+    ) -> Result<Child> {
+        let egress_socket = dir.join("egress.sock");
+        let listener = tokio::net::UnixListener::bind(&egress_socket)
+            .context("Cannot bind browser egress socket")?;
+        let child = sandbox
+            .spawn(
+                socket.parent().context("No CDP directory")?,
+                socket,
+                &egress_socket,
+                spawn,
+            )
+            .await?;
+        serve_egress(egress, listener, spawn);
+        Ok(child)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn spawn_sandboxed(
+        &self,
+        sandbox: &sandbox::Sandbox,
+        dir: &Path,
+        socket: &Path,
+        spawn: &Spawn<'_>,
+        egress: &mut JoinSet<Result<()>>,
+    ) -> Result<Child> {
+        // The profile lets the browser reach this port only.
+        let (listener, port) = egress_port().await?;
+        let child = sandbox.spawn(dir, socket, port, spawn).await?;
+        serve_egress(egress, listener, spawn);
+        Ok(child)
+    }
+}
+
+async fn egress_port() -> Result<(tokio::net::TcpListener, u16)> {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .context("Cannot bind browser egress port")?;
+    let port = listener.local_addr()?.port();
+    Ok((listener, port))
+}
+
+fn serve_egress(
+    egress: &mut JoinSet<Result<()>>,
+    listener: impl egress::Listener + Send + Sync + 'static,
+    spawn: &Spawn<'_>,
+) {
+    egress.spawn(egress::serve(
+        listener,
+        Arc::clone(spawn.rules),
+        Arc::clone(spawn.log),
+    ));
+}
+
 struct LocalProcess {
     pid: Option<u32>,
     child: Child,
+    sandboxed: bool,
     memory_mb: u32,
     egress: JoinSet<Result<()>>,
     _dir: TempDir,
@@ -284,13 +367,13 @@ impl Process for LocalProcess {
     async fn ended(&mut self) -> EndReason {
         tokio::select! {
             status = self.child.wait() => {
-                if status.is_ok_and(sandbox::exited_over_memory) {
+                if self.sandboxed && status.is_ok_and(sandbox::exited_over_memory) {
                     EndReason::Oom
                 } else {
                     EndReason::Crashed
                 }
             }
-            () = sandbox::memory_exceeded(self.pid, self.memory_mb) => {
+            () = watch_memory(self.pid, self.memory_mb, self.sandboxed) => {
                 let _ = self.child.kill().await;
                 EndReason::Oom
             }
@@ -304,6 +387,17 @@ impl Process for LocalProcess {
     async fn kill(mut self) {
         self.egress.shutdown().await;
         let _ = self.child.kill().await;
+    }
+}
+
+/// Linux's sandbox enforces the limit inside, see [`sandbox::exited_over_memory`]; otherwise the
+/// browser's resident size is polled from here.
+async fn watch_memory(pid: Option<u32>, memory_mb: u32, sandboxed: bool) {
+    match pid {
+        Some(pid) if !(sandboxed && cfg!(target_os = "linux")) => {
+            process::memory_exceeded(pid, memory_mb).await;
+        }
+        _ => std::future::pending().await,
     }
 }
 

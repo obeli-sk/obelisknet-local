@@ -1,18 +1,17 @@
 //! Lightpanda under macOS Seatbelt (`sandbox-exec`): its only network is the session's egress
 //! port on loopback and its CDP socket; it writes only to the session directory and cannot read
-//! the user's home directory.
+//! the user's home directory. Its memory limit is polled from outside, like the unsandboxed
+//! browser's.
 use super::process::{executable, relay, started};
 use anyhow::{Context as _, Result};
 use obelisknet_lightpanda::{LIGHTPANDA_ENV, Spawn, lightpanda_args};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
 };
 use tokio::process::{Child, Command};
 
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
-const MEMORY_CHECK: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 pub struct Sandbox {
@@ -122,38 +121,7 @@ fn profile(proxy_port: u16, deny_home: bool) -> String {
     )
 }
 
-/// The browser is killed from outside, see [`memory_exceeded`].
+/// The browser is killed from outside when over its memory limit.
 pub fn exited_over_memory(_status: std::process::ExitStatus) -> bool {
     false
-}
-
-/// Returns once the browser uses more than `memory_mb` of resident memory.
-pub async fn memory_exceeded(pid: Option<u32>, memory_mb: u32) {
-    let Some(pid) = pid else {
-        return std::future::pending().await;
-    };
-    let mut check = tokio::time::interval(MEMORY_CHECK);
-    loop {
-        check.tick().await;
-        if rss_kb(pid).is_some_and(|rss| rss > u64::from(memory_mb) * 1024) {
-            return;
-        }
-    }
-}
-
-fn rss_kb(pid: u32) -> Option<u64> {
-    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
-    let size = libc::c_int::try_from(size_of::<libc::proc_taskinfo>()).ok()?;
-    // SAFETY: proc_pidinfo writes at most `size` bytes into `info`.
-    let written = unsafe {
-        libc::proc_pidinfo(
-            libc::c_int::try_from(pid).ok()?,
-            libc::PROC_PIDTASKINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    // SAFETY: a full write initialized every field.
-    (written == size).then(|| unsafe { info.assume_init() }.pti_resident_size / 1024)
 }
