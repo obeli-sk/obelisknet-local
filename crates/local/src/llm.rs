@@ -34,28 +34,32 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(600);
 pub struct Args {
     /// Where the LLM integration listens; the app's variable is this URL with `/v1`, as the
     /// cloud's `http://127.0.0.1:9190/v1`.
-    #[arg(long, env = "OBELISKNET_LLM_LISTEN", default_value = "127.0.0.1:9190")]
+    #[arg(
+        long,
+        env = "OBELISKNET_LOCAL_LLM_LISTEN",
+        default_value = "127.0.0.1:9190"
+    )]
     llm_listen: SocketAddr,
     /// The endpoint requests go to, including its version path, as a custom LLM connection's
     /// base URL: e.g. https://openrouter.ai/api/v1 or http://127.0.0.1:11434/v1.
-    #[arg(long, env = "OBELISKNET_LLM_BASE_URL")]
+    #[arg(long, env = "OBELISKNET_LOCAL_LLM_BASE_URL")]
     llm_base_url: Option<String>,
     /// Bearer token for the endpoint, as a custom LLM connection's key.
     #[arg(
         long,
-        env = "OBELISKNET_LLM_API_KEY",
+        env = "OBELISKNET_LOCAL_LLM_API_KEY",
         hide_env_values = true,
         default_value = ""
     )]
     llm_api_key: String,
     /// Model used for requests naming the model `default`, listed first in /v1/models, as an
     /// account's default model.
-    #[arg(long, env = "OBELISKNET_LLM_DEFAULT_MODEL")]
+    #[arg(long, env = "OBELISKNET_LOCAL_LLM_DEFAULT_MODEL")]
     llm_default_model: Option<String>,
     /// Rules adding `obelisk_apis` to each listed model, replacing the cloud's defaults as a custom
     /// LLM connection's API rules do: a JSON list of `{"api", "pattern"}`, the first match preferred,
     /// e.g. `[{"api":"openai_chat","pattern":".*"}]`.
-    #[arg(long, env = "OBELISKNET_LLM_API_RULES")]
+    #[arg(long, env = "OBELISKNET_LOCAL_LLM_API_RULES")]
     llm_api_rules: Option<String>,
 }
 
@@ -86,8 +90,9 @@ async fn serve(
 ) -> Result<()> {
     let base_url = args.llm_base_url.as_deref().map(base_url).transpose()?;
     let rules = match &args.llm_api_rules {
-        Some(json) => serde_json::from_str::<Vec<Rule>>(json)
-            .context("OBELISKNET_LLM_API_RULES must be a JSON list of {\"api\", \"pattern\"}")?,
+        Some(json) => serde_json::from_str::<Vec<Rule>>(json).context(
+            "OBELISKNET_LOCAL_LLM_API_RULES must be a JSON list of {\"api\", \"pattern\"}",
+        )?,
         None => policy::default_rules(),
     };
     let rules = Rules::compile(&rules).map_err(|reason| anyhow::anyhow!("API rules: {reason}"))?;
@@ -105,7 +110,7 @@ async fn serve(
         ),
         None => tracing::warn!(
             "Serving the LLM integration on http://{}/v1 without an endpoint: set \
-             OBELISKNET_LLM_BASE_URL or --llm-base-url, or LLM requests fail",
+             OBELISKNET_LOCAL_LLM_BASE_URL or --llm-base-url, or LLM requests fail",
             args.llm_listen
         ),
     }
@@ -193,7 +198,7 @@ impl Gateway {
             error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "server_error",
-                "obelisknet-local has no LLM endpoint: set OBELISKNET_LLM_BASE_URL",
+                "obelisknet-local has no LLM endpoint: set OBELISKNET_LOCAL_LLM_BASE_URL",
             )
         } else {
             match (method.clone(), path.as_str()) {

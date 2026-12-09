@@ -35,7 +35,7 @@ pub struct Args {
     /// Where the browser listens, the cloud's `BROWSER_URL`.
     #[arg(
         long,
-        env = "OBELISKNET_BROWSER_LISTEN",
+        env = "OBELISKNET_LOCAL_BROWSER_LISTEN",
         default_value = "127.0.0.1:9195"
     )]
     browser_listen: SocketAddr,
@@ -43,11 +43,11 @@ pub struct Args {
     lightpanda: Option<PathBuf>,
     /// Rootless Bubblewrap executable.
     #[cfg(target_os = "linux")]
-    #[arg(long, env = "OBELISKNET_BWRAP", default_value = "bwrap")]
+    #[arg(long, env = "OBELISKNET_LOCAL_BWRAP", default_value = "bwrap")]
     bwrap: PathBuf,
     /// Nix runtime dependencies, as listed in a closureInfo store-paths file.
     #[cfg(target_os = "linux")]
-    #[arg(long, env = "OBELISKNET_BROWSER_CLOSURE")]
+    #[arg(long, env = "OBELISKNET_LOCAL_BROWSER_CLOSURE")]
     runtime_closure: Option<PathBuf>,
     /// CA bundle the browser trusts for HTTPS; defaults to `SSL_CERT_FILE`.
     #[arg(long, env = "LIGHTPANDA_CA_CERT")]
@@ -69,7 +69,7 @@ pub struct Args {
     /// browser could then bypass its proxy and the allowed_host rules, and read your files.
     #[arg(
         long,
-        env = "OBELISKNET_BROWSER_UNSANDBOXED",
+        env = "OBELISKNET_LOCAL_BROWSER_UNSANDBOXED",
         value_parser = clap::builder::BoolishValueParser::new(),
         default_value_t = false,
         num_args = 0..=1,

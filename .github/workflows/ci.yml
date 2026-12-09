@@ -47,13 +47,13 @@ jobs:
 
       # Before user namespaces are allowed, as on a stock Ubuntu.
       - name: End-to-end, unsandboxed
-        run: OBELISKNET_BROWSER_UNSANDBOXED=true nix develop --command just e2e
+        run: OBELISKNET_LOCAL_BROWSER_UNSANDBOXED=true nix develop --command just e2e
 
       - name: Allow Bubblewrap user namespaces on AppArmor runners
         run: |
           restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
           if [[ -r "$restriction" && $(< "$restriction") == 1 ]]; then
-            bwrap=$(nix develop --command printenv OBELISKNET_BWRAP)
+            bwrap=$(nix develop --command printenv OBELISKNET_LOCAL_BWRAP)
             bwrap=$(readlink -f "$bwrap")
             printf 'abi <abi/4.0>,\n%s flags=(unconfined) {\n  userns,\n}\n' "$bwrap" |
               sudo apparmor_parser -r
@@ -93,7 +93,7 @@ jobs:
       # Also when Seatbelt failed, to tell its failures from Lightpanda's.
       - name: End-to-end, unsandboxed
         if: ${{ !cancelled() }}
-        run: OBELISKNET_BROWSER_UNSANDBOXED=true nix develop --command just e2e
+        run: OBELISKNET_LOCAL_BROWSER_UNSANDBOXED=true nix develop --command just e2e
 
       # Obelisk's JS components on Boa instead of V8.
       - name: End-to-end on Boa

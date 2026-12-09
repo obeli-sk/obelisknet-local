@@ -47,8 +47,8 @@
           LIGHTPANDA = "${lightpanda}/bin/lightpanda";
           LIGHTPANDA_CA_CERT = caBundle;
         } // pkgs.lib.optionalAttrs isLinux {
-          OBELISKNET_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
-          OBELISKNET_BROWSER_CLOSURE = "${browserRuntime}/store-paths";
+          OBELISKNET_LOCAL_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
+          OBELISKNET_LOCAL_BROWSER_CLOSURE = "${browserRuntime}/store-paths";
         };
         local = rustPlatform.buildRustPackage {
           pname = "obelisknet-local";

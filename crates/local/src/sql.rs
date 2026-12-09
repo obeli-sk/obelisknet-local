@@ -17,10 +17,14 @@ const RELOAD: Duration = Duration::from_secs(1);
 #[group(id = "sql")]
 pub struct Args {
     /// Where the SQL service listens, the cloud's `DATABASE_URL`.
-    #[arg(long, env = "OBELISKNET_SQL_LISTEN", default_value = "127.0.0.1:9198")]
+    #[arg(
+        long,
+        env = "OBELISKNET_LOCAL_SQL_LISTEN",
+        default_value = "127.0.0.1:9198"
+    )]
     sql_listen: SocketAddr,
     /// The database file; defaults to where `obelisk cloud app db pull --sql` restores the app's.
-    #[arg(long, env = "OBELISKNET_SQL_DB")]
+    #[arg(long, env = "OBELISKNET_LOCAL_SQL_DB")]
     db: Option<PathBuf>,
     /// Caps the database size in pages of 4 KiB, as the cloud's plan does.
     #[arg(long)]
