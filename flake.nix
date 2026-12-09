@@ -31,6 +31,13 @@
         rustPlatform = pkgs.makeRustPlatform { cargo = rustToolchain; rustc = rustToolchain; };
         inherit (pkgs.stdenv.hostPlatform) isLinux;
         lightpanda = obelisknet-integrations.packages.${system}.lightpanda;
+        # On Apple silicon, the release's Linux-built cross binary, which references no store
+        # paths: substituted from Cachix instead of building obelisk from source. Without the
+        # cache entry this needs an x86_64-linux builder.
+        obeliskPkg =
+          if system == "aarch64-darwin"
+          then obelisk.packages.x86_64-linux.obeliskCross-aarch64-apple-darwin
+          else obelisk.packages.${system}.default;
         browserRuntime = pkgs.closureInfo {
           rootPaths = [ lightpanda pkgs.glibc pkgs.stdenv.cc.cc.lib ];
         };
@@ -68,7 +75,7 @@
         # `nix develop` never sets SSL_CERT_FILE from the shell's definition, so the browser gets
         # LIGHTPANDA_CA_CERT.
         devShells.default = pkgs.mkShell ({
-          packages = [ rustToolchain obelisk.packages.${system}.default lightpanda pkgs.just pkgs.curl ]
+          packages = [ rustToolchain obeliskPkg lightpanda pkgs.just pkgs.curl ]
             # scripts/sync-branch-protection.sh
             ++ [ pkgs.gh pkgs.jq pkgs.yq-go ];
         } // browserEnv);
