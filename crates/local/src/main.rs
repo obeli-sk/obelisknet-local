@@ -29,6 +29,7 @@ struct Cli {
 enum Command {
     /// Serves the `browser` integration of an app.toml, as the cloud does on `BROWSER_URL`.
     Browser(browser::Args),
+    #[cfg(target_os = "linux")]
     #[command(hide = true)]
     BrowserSandbox(browser::sandbox::Args),
     /// Serves the `sql` integration of an app.toml from a local SQLite file, as the cloud does on
@@ -45,6 +46,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
     match Cli::parse().command {
         Command::Browser(args) => browser::run(args).await,
+        #[cfg(target_os = "linux")]
         Command::BrowserSandbox(args) => std::process::exit(browser::sandbox::run(args).await?),
         Command::Sql(args) => sql::run(args).await,
     }

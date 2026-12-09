@@ -1,6 +1,15 @@
-//! The browser integration with a rootless sandbox and per-session egress proxy.
+//! The browser integration with a sandbox and per-session egress proxy: rootless Bubblewrap on
+//! Linux, Seatbelt on macOS.
 mod egress;
+mod process;
+#[cfg(target_os = "linux")]
 pub mod sandbox;
+#[cfg(target_os = "macos")]
+mod seatbelt;
+#[cfg(target_os = "macos")]
+use seatbelt as sandbox;
+
+use process::CDP_SOCKET;
 
 use anyhow::{Context as _, Result, ensure};
 use obelisknet_lightpanda::{
@@ -14,7 +23,7 @@ use std::{
     time::Duration,
 };
 use tempfile::TempDir;
-use tokio::{net::UnixListener, process::Child, task::JoinSet};
+use tokio::{process::Child, task::JoinSet};
 
 /// How often app.toml is checked for changes.
 const RELOAD: Duration = Duration::from_secs(1);
@@ -34,9 +43,11 @@ pub struct Args {
     #[arg(long, env = "LIGHTPANDA")]
     lightpanda: PathBuf,
     /// Rootless Bubblewrap executable.
+    #[cfg(target_os = "linux")]
     #[arg(long, env = "OBELISKNET_BWRAP", default_value = "bwrap")]
     bwrap: PathBuf,
     /// Nix runtime dependencies, as listed in a closureInfo store-paths file.
+    #[cfg(target_os = "linux")]
     #[arg(long, env = "OBELISKNET_BROWSER_CLOSURE")]
     runtime_closure: Option<PathBuf>,
     /// CA bundle the browser trusts for HTTPS; defaults to `SSL_CERT_FILE`.
@@ -70,6 +81,7 @@ pub async fn run(args: Args) -> Result<()> {
         .prefix("obk-")
         .tempdir_in(runtime)
         .context("Cannot create a private browser runtime directory")?;
+    #[cfg(target_os = "linux")]
     let sandbox = sandbox::Sandbox::new(
         &args.bwrap,
         &args.lightpanda,
@@ -77,10 +89,13 @@ pub async fn run(args: Args) -> Result<()> {
         args.runtime_closure.as_deref(),
         args.browser_logs,
     )?;
+    #[cfg(target_os = "macos")]
+    let sandbox = sandbox::Sandbox::new(&args.lightpanda, &ca_cert, args.browser_logs)?;
     let service = Service::new(
         Local {
             sandbox,
-            root: root.path().to_owned(),
+            // Seatbelt matches resolved paths, such as /private/tmp for /tmp on macOS.
+            root: root.path().canonicalize()?,
         },
         Config {
             listen: args.listen,
@@ -205,23 +220,47 @@ impl Spawner for Local {
             .tempdir_in(&self.root)?;
         let cdp_dir = dir.path().join("cdp");
         std::fs::create_dir(&cdp_dir)?;
-        let socket = cdp_dir.join(sandbox::CDP_SOCKET);
-        let egress_socket = dir.path().join("egress.sock");
-        let listener =
-            UnixListener::bind(&egress_socket).context("Cannot bind browser egress socket")?;
-        let child = self
-            .sandbox
-            .spawn(&cdp_dir, &socket, &egress_socket, &spawn)
-            .await?;
+        let socket = cdp_dir.join(CDP_SOCKET);
         let mut egress = JoinSet::new();
-        egress.spawn(egress::serve(
-            listener,
-            Arc::clone(spawn.rules),
-            Arc::clone(spawn.log),
-        ));
+        #[cfg(target_os = "linux")]
+        let child = {
+            let egress_socket = dir.path().join("egress.sock");
+            let listener = tokio::net::UnixListener::bind(&egress_socket)
+                .context("Cannot bind browser egress socket")?;
+            let child = self
+                .sandbox
+                .spawn(&cdp_dir, &socket, &egress_socket, &spawn)
+                .await?;
+            egress.spawn(egress::serve(
+                listener,
+                Arc::clone(spawn.rules),
+                Arc::clone(spawn.log),
+            ));
+            child
+        };
+        #[cfg(target_os = "macos")]
+        let child = {
+            // The profile lets the browser reach this port only.
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .context("Cannot bind browser egress port")?;
+            let port = listener.local_addr()?.port();
+            let child = self
+                .sandbox
+                .spawn(dir.path(), &socket, port, &spawn)
+                .await?;
+            egress.spawn(egress::serve(
+                listener,
+                Arc::clone(spawn.rules),
+                Arc::clone(spawn.log),
+            ));
+            child
+        };
         Ok(LocalProcess {
+            pid: child.id(),
             child,
             egress,
+            memory_mb: spawn.memory_mb,
             _dir: dir,
             socket,
         })
@@ -229,7 +268,9 @@ impl Spawner for Local {
 }
 
 struct LocalProcess {
+    pid: Option<u32>,
     child: Child,
+    memory_mb: u32,
     egress: JoinSet<Result<()>>,
     _dir: TempDir,
     socket: PathBuf,
@@ -243,11 +284,15 @@ impl Process for LocalProcess {
     async fn ended(&mut self) -> EndReason {
         tokio::select! {
             status = self.child.wait() => {
-                if status.ok().and_then(|status| status.code()) == Some(sandbox::MEMORY_EXCEEDED) {
+                if status.is_ok_and(sandbox::exited_over_memory) {
                     EndReason::Oom
                 } else {
                     EndReason::Crashed
                 }
+            }
+            () = sandbox::memory_exceeded(self.pid, self.memory_mb) => {
+                let _ = self.child.kill().await;
+                EndReason::Oom
             }
             result = self.egress.join_next() => {
                 tracing::warn!(?result, "Browser egress stopped");

@@ -803,6 +803,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "obelisknet-lightpanda",
  "obelisknet-lightpanda-app-toml",
  "obelisknet-sql",

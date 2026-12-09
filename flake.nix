@@ -24,14 +24,24 @@
     };
   };
   outputs = { self, nixpkgs, flake-utils, rust-overlay, obelisk, obelisknet-integrations }:
-    flake-utils.lib.eachSystem [ "x86_64-linux" ] (system:
+    flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (system:
       let
         pkgs = import nixpkgs { inherit system; overlays = [ (import rust-overlay) ]; };
         rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
         rustPlatform = pkgs.makeRustPlatform { cargo = rustToolchain; rustc = rustToolchain; };
+        inherit (pkgs.stdenv.hostPlatform) isLinux;
         lightpanda = obelisknet-integrations.packages.${system}.lightpanda;
         browserRuntime = pkgs.closureInfo {
           rootPaths = [ lightpanda pkgs.glibc pkgs.stdenv.cc.cc.lib ];
+        };
+        caBundle = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+        # Linux sandboxes Lightpanda with Bubblewrap; macOS with its own sandbox-exec.
+        browserEnv = {
+          LIGHTPANDA = "${lightpanda}/bin/lightpanda";
+          LIGHTPANDA_CA_CERT = caBundle;
+        } // pkgs.lib.optionalAttrs isLinux {
+          OBELISKNET_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
+          OBELISKNET_BROWSER_CLOSURE = "${browserRuntime}/store-paths";
         };
         local = rustPlatform.buildRustPackage {
           pname = "obelisknet-local";
@@ -45,13 +55,9 @@
           # Reported by `obelisknet-local --version`.
           OBELISKNET_LOCAL_GIT_SHA = self.shortRev or self.dirtyShortRev or "";
           nativeBuildInputs = [ pkgs.makeWrapper ];
-          postInstall = ''
-            wrapProgram $out/bin/obelisknet-local \
-              --set-default LIGHTPANDA ${lightpanda}/bin/lightpanda \
-              --set-default OBELISKNET_BWRAP ${pkgs.bubblewrap}/bin/bwrap \
-              --set-default OBELISKNET_BROWSER_CLOSURE ${browserRuntime}/store-paths \
-              --set-default LIGHTPANDA_CA_CERT ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
-          '';
+          postInstall = "wrapProgram $out/bin/obelisknet-local "
+            + pkgs.lib.concatStringsSep " "
+              (pkgs.lib.mapAttrsToList (name: value: "--set-default ${name} ${value}") browserEnv);
         };
       in
       {
@@ -59,15 +65,12 @@
           inherit lightpanda;
           default = local;
         };
-        devShells.default = pkgs.mkShell {
+        # `nix develop` never sets SSL_CERT_FILE from the shell's definition, so the browser gets
+        # LIGHTPANDA_CA_CERT.
+        devShells.default = pkgs.mkShell ({
           packages = [ rustToolchain obelisk.packages.${system}.default lightpanda pkgs.just pkgs.curl ]
             # scripts/sync-branch-protection.sh
             ++ [ pkgs.gh pkgs.jq pkgs.yq-go ];
-          LIGHTPANDA = "${lightpanda}/bin/lightpanda";
-          OBELISKNET_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
-          OBELISKNET_BROWSER_CLOSURE = "${browserRuntime}/store-paths";
-          # `nix develop` never sets SSL_CERT_FILE from the shell's definition.
-          LIGHTPANDA_CA_CERT = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-        };
+        } // browserEnv);
       });
 }
