@@ -10,6 +10,7 @@ mod unsandboxed;
 #[cfg(target_os = "macos")]
 use seatbelt as sandbox;
 
+use crate::{Files, Shutdown, stopped};
 use process::CDP_SOCKET;
 
 use anyhow::{Context as _, Result, ensure};
@@ -28,21 +29,18 @@ use tokio::{process::Child, task::JoinSet};
 
 /// How often app.toml is checked for changes.
 const RELOAD: Duration = Duration::from_secs(1);
-#[derive(clap::Args)]
+#[derive(clap::Args, Clone)]
+#[group(id = "browser")]
 pub struct Args {
-    /// The app.toml with a `[cloud.integrations.<name>]` table of `type = "browser"`; re-read
-    /// when it changes, which ends open sessions as a cloud restart would.
-    #[arg(long, default_value = "app.toml")]
-    app: PathBuf,
-    /// Where the service listens, the cloud's `BROWSER_URL`.
-    #[arg(long, default_value = "127.0.0.1:9195")]
-    listen: SocketAddr,
-    /// The local Obelisk's server.toml, whose `debug` http_server debug sessions reach, as the
-    /// cloud's does. Re-read with app.toml; a missing file has no debug server.
-    #[arg(long, default_value = "server.toml")]
-    server_config: PathBuf,
+    /// Where the browser listens, the cloud's `BROWSER_URL`.
+    #[arg(
+        long,
+        env = "OBELISKNET_BROWSER_LISTEN",
+        default_value = "127.0.0.1:9195"
+    )]
+    browser_listen: SocketAddr,
     #[arg(long, env = "LIGHTPANDA")]
-    lightpanda: PathBuf,
+    lightpanda: Option<PathBuf>,
     /// Rootless Bubblewrap executable.
     #[cfg(target_os = "linux")]
     #[arg(long, env = "OBELISKNET_BWRAP", default_value = "bwrap")]
@@ -55,7 +53,7 @@ pub struct Args {
     #[arg(long, env = "LIGHTPANDA_CA_CERT")]
     ca_cert: Option<PathBuf>,
     /// Obelisk API, where denied requests are reported as system events.
-    #[arg(long, default_value = "http://127.0.0.1:5005")]
+    #[arg(long, env = "OBELISK_API_URL", default_value = "http://127.0.0.1:5005")]
     obelisk_api: String,
     #[arg(
         long,
@@ -80,7 +78,14 @@ pub struct Args {
     unsandboxed: bool,
 }
 
-pub async fn run(args: Args) -> Result<()> {
+/// Serves the browser until `shutdown`. app.toml and server.toml are re-read when they change,
+/// which ends open sessions as a cloud restart would; server.toml's `debug` http_server is what
+/// debug sessions reach, as the cloud's is.
+pub async fn run(args: Args, files: Files, shutdown: Shutdown) -> Result<()> {
+    let lightpanda = args
+        .lightpanda
+        .as_deref()
+        .context("Pass the Lightpanda executable in --lightpanda or LIGHTPANDA")?;
     let ca_cert = args
         .ca_cert
         .clone()
@@ -99,12 +104,12 @@ pub async fn run(args: Args) -> Result<()> {
              allowed_host rules and read your files"
         );
         Launch::Unsandboxed(unsandboxed::Unsandboxed::new(
-            &args.lightpanda,
+            lightpanda,
             &ca_cert,
             args.browser_logs,
         )?)
     } else {
-        Launch::Sandboxed(sandbox(&args, &ca_cert).context(UNSANDBOXED_HINT)?)
+        Launch::Sandboxed(sandbox(&args, lightpanda, &ca_cert).context(UNSANDBOXED_HINT)?)
     };
     let service = Service::new(
         Local {
@@ -113,12 +118,12 @@ pub async fn run(args: Args) -> Result<()> {
             root: root.path().canonicalize()?,
         },
         Config {
-            listen: args.listen,
+            listen: args.browser_listen,
         },
     );
     service.set_denial_hint(app_toml::denial_hint);
     service.set_obelisk_api(args.obelisk_api.clone(), args.obelisk_api_token.clone());
-    let served = watch(&args, &service).await;
+    let served = watch(&args, &files, &service, shutdown).await;
     let _ = service.configure(None).await;
     served
 }
@@ -127,10 +132,10 @@ const UNSANDBOXED_HINT: &str = "Cannot sandbox the browser; see the Browser sect
     obelisknet-local's README, or pass --unsandboxed to run it without one";
 
 #[cfg(target_os = "linux")]
-fn sandbox(args: &Args, ca_cert: &Path) -> Result<sandbox::Sandbox> {
+fn sandbox(args: &Args, lightpanda: &Path, ca_cert: &Path) -> Result<sandbox::Sandbox> {
     sandbox::Sandbox::new(
         &args.bwrap,
-        &args.lightpanda,
+        lightpanda,
         ca_cert,
         args.runtime_closure.as_deref(),
         args.browser_logs,
@@ -138,19 +143,23 @@ fn sandbox(args: &Args, ca_cert: &Path) -> Result<sandbox::Sandbox> {
 }
 
 #[cfg(target_os = "macos")]
-fn sandbox(args: &Args, ca_cert: &Path) -> Result<sandbox::Sandbox> {
-    sandbox::Sandbox::new(&args.lightpanda, ca_cert, args.browser_logs)
+fn sandbox(args: &Args, lightpanda: &Path, ca_cert: &Path) -> Result<sandbox::Sandbox> {
+    sandbox::Sandbox::new(lightpanda, ca_cert, args.browser_logs)
 }
 
 /// Applies app.toml and server.toml until interrupted; a broken edit keeps the previous
 /// settings.
-async fn watch(args: &Args, service: &Service) -> Result<()> {
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+async fn watch(
+    args: &Args,
+    files: &Files,
+    service: &Service,
+    mut shutdown: Shutdown,
+) -> Result<()> {
     let mut applied: Option<(String, Option<String>)> = None;
     loop {
-        let text = std::fs::read_to_string(&args.app)
-            .with_context(|| format!("Cannot read {}", args.app.display()))
-            .and_then(|app| Ok((app, read_optional(&args.server_config)?)));
+        let text = std::fs::read_to_string(&files.app)
+            .with_context(|| format!("Cannot read {}", files.app.display()))
+            .and_then(|app| Ok((app, read_optional(&files.server_config)?)));
         match text {
             Ok(text) if applied.as_ref() != Some(&text) => {
                 let configured = match settings(&text.0, text.1.as_deref()) {
@@ -163,7 +172,7 @@ async fn watch(args: &Args, service: &Service) -> Result<()> {
                 match configured {
                     Ok(Some(settings)) => tracing::info!(
                         "Serving the browser on http://{} for {} allowed_host entries{}",
-                        args.listen,
+                        args.browser_listen,
                         settings.allowed_host.len(),
                         settings
                             .debug
@@ -171,7 +180,7 @@ async fn watch(args: &Args, service: &Service) -> Result<()> {
                             .map(|debug| format!(", debug sessions on port {}", debug.port))
                             .unwrap_or_default()
                     ),
-                    Ok(None) => tracing::warn!("No browser integration in {}", args.app.display()),
+                    Ok(None) => tracing::warn!("No browser integration in {}", files.app.display()),
                     Err(err) if applied.is_none() => return Err(err),
                     Err(err) => tracing::error!("Keeping the previous settings: {err:#}"),
                 }
@@ -182,8 +191,7 @@ async fn watch(args: &Args, service: &Service) -> Result<()> {
             Err(err) => tracing::error!("Keeping the previous settings: {err:#}"),
         }
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Ok(()),
-            _ = terminate.recv() => return Ok(()),
+            () = stopped(&mut shutdown) => return Ok(()),
             () = tokio::time::sleep(RELOAD) => {}
         }
     }

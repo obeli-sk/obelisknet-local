@@ -62,14 +62,23 @@ fn error(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
 
 async fn read_json<T: DeserializeOwned>(
     request: Request<Incoming>,
-) -> Result<T, Response<Full<Bytes>>> {
+) -> Result<T, Box<Response<Full<Bytes>>>> {
     let body = Limited::new(request.into_body(), MAX_REQUEST_BYTES)
         .collect()
         .await
-        .map_err(|_| error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"))?
+        .map_err(|_| {
+            Box::new(error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Request body too large",
+            ))
+        })?
         .to_bytes();
-    serde_json::from_slice(&body)
-        .map_err(|err| error(StatusCode::BAD_REQUEST, &format!("Invalid request: {err}")))
+    serde_json::from_slice(&body).map_err(|err| {
+        Box::new(error(
+            StatusCode::BAD_REQUEST,
+            &format!("Invalid request: {err}"),
+        ))
+    })
 }
 
 fn pipeline_error(err: &PipelineError) -> Response<Full<Bytes>> {
@@ -103,7 +112,7 @@ pub async fn handle(db: &Arc<Database>, request: Request<Incoming>) -> Response<
         (&Method::POST, "/v2/pipeline" | "/v3/pipeline") => {
             let pipeline = match read_json(request).await {
                 Ok(pipeline) => pipeline,
-                Err(response) => return response,
+                Err(response) => return *response,
             };
             match db.pipeline(pipeline, access).await {
                 Ok(result) => with_access(
@@ -121,7 +130,7 @@ pub async fn handle(db: &Arc<Database>, request: Request<Incoming>) -> Response<
         (&Method::POST, "/v3/cursor") => {
             let cursor: hrana::CursorRequest = match read_json(request).await {
                 Ok(cursor) => cursor,
-                Err(response) => return response,
+                Err(response) => return *response,
             };
             let pipeline = hrana::PipelineRequest {
                 baton: cursor.baton,

@@ -10,22 +10,32 @@ publish = false
 [dependencies]
 obelisknet-lightpanda = { path = "../../vendor/obelisknet-integrations/browser/service" }
 obelisknet-lightpanda-app-toml = { path = "../../vendor/obelisknet-integrations/browser/app-toml" }
+obelisknet-lightpanda-policy = { path = "../../vendor/obelisknet-integrations/browser/policy" }
+obelisknet-llm-policy = { path = "../../vendor/obelisknet-integrations/llm/policy" }
 obelisknet-sql = { path = "../../vendor/obelisknet-integrations/sql/service" }
 directories = "6"
+futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+webpki-roots = "1"
 anyhow = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 const_format = "0.2.37"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-serde_json = "1"
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "server", "tokio"] }
+serde_json = { version = "1", features = ["raw_value"] }
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

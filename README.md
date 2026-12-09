@@ -1,12 +1,39 @@
 # obelisknet-local
 
 Obelisk cloud integrations for a local `obelisk server run`, so an app that uses them runs
-unchanged on a laptop: the `browser` and `sql` integrations.
+unchanged on a laptop: the `browser`, `llm` and `sql` integrations.
+
+```sh
+obelisknet-local serve --app app.toml --server-config server.toml
+```
+
+One process serves every integration in the app's `[cloud.integrations]` on the cloud's port:
+
+| Type      | URL                          | Cloud default variable |
+|-----------|------------------------------|------------------------|
+| `browser` | `http://127.0.0.1:9195`      | `BROWSER_URL`          |
+| `llm`     | `http://127.0.0.1:9190/v1`   | `LLM_BASE_URL`         |
+| `sql`     | `http://127.0.0.1:9198`      | `DATABASE_URL`         |
+
+Set each integration's `env` variable to its URL for the local server. The browser scopes sessions
+by the calling execution, so list its origin in server.toml; Obelisk then adds the execution's ID to
+requests, as the cloud's generated server.toml does:
+
+```toml
+# server.toml
+[integrations]
+origins = ["http://127.0.0.1:9195"]
+```
+
+`OBELISKNET_BROWSER_LISTEN`, `OBELISKNET_LLM_LISTEN` and `OBELISKNET_SQL_LISTEN` (or the matching
+flags) move an integration, e.g. for parallel test suites; its `env` variable then has to follow.
+app.toml and server.toml are re-read when they change; adding or removing an integration needs a
+restart. `github` and `email` are not served locally. `--help` lists each integration's options.
 
 ## Browser
 
-`obelisknet-local browser --app app.toml --server-config server.toml` reads the app's
-`[cloud.integrations.<name>]` table with `type = "browser"` and serves the same session API as the cloud on `http://127.0.0.1:9195`. It is
+The browser reads the app's `[cloud.integrations.<name>]` table with `type = "browser"` and serves
+the same session API as the cloud on `http://127.0.0.1:9195`. It is
 the cloud's service from [obelisknet-integrations](https://github.com/obeli-sk/obelisknet-integrations)
 with the same Lightpanda release, so steps, request interception, session logs and denial system
 events behave the same. Both files are re-read when they change; a change ends open sessions, as
@@ -20,11 +47,7 @@ export OBELISK_API_TOKEN=...   # Same for both, so denials show up as system eve
 ```
 
 ```toml
-# server.toml
-[integrations]
-origins = ["http://127.0.0.1:9195"]
-
-# Only for debug sessions: the cloud's loopback `debug` server.
+# server.toml, only for debug sessions: the cloud's loopback `debug` server.
 [http_server.debug]
 listening_addr = "127.0.0.1:9092"
 ```
@@ -70,9 +93,30 @@ paths inside Lightpanda, since the proxy forwards TLS without decrypting it.
 The local memory limit checks Lightpanda's resident size. The cloud uses cgroups and fits
 session memory into `cloud.memory`.
 
+## LLM
+
+The `llm` integration forwards to the endpoint in `--llm-base-url` or `OBELISKNET_LLM_BASE_URL`,
+as the cloud's gateway does for a custom LLM connection: `GET /v1/models`, `POST
+/v1/chat/completions`, `/v1/responses` and `/v1/messages` go to the same paths under the base URL,
+which includes its version path. The app's own `Authorization` header is replaced by
+`OBELISKNET_LLM_API_KEY` when set. As in the cloud, requests with fields outside the gateway's
+allowlist are refused, and `OBELISKNET_LLM_DEFAULT_MODEL` stands in for the model `default`
+and is listed first in `/v1/models`. Each listed model gets `obelisk_apis`, the APIs that suit it,
+from the cloud's default API rules; `OBELISKNET_LLM_API_RULES` replaces them with a JSON list such as
+`[{"api":"openai_chat","pattern":".*"}]`, as a connection's API rules do in the cloud. The rules and
+allowlist come from `obelisknet-llm-policy`, the gateway's own crate.
+Unlike the cloud, the base URL may be plain HTTP, for endpoints on this machine. Without a base URL
+the integration still starts, so apps that never call the LLM run, and answers 503.
+
+```sh
+export OBELISKNET_LLM_BASE_URL=https://openrouter.ai/api/v1   # Or Ollama, vLLM, ...
+export OBELISKNET_LLM_API_KEY=...
+export LLM_BASE_URL=http://127.0.0.1:9190/v1                  # For the local Obelisk.
+```
+
 ## SQL
 
-`obelisknet-local sql --app app.toml` serves the app's `[cloud.integrations.<name>]` table with
+The `sql` integration serves the app's `[cloud.integrations.<name>]` table with
 `type = "sql"` on `http://127.0.0.1:9198`: Hrana over HTTP with JSON (v2 `POST /v2/pipeline` and
 v3 `POST /v3/pipeline` and `/v3/cursor`), the protocol of libSQL clients, from a SQLite file. It is the cloud's service from
 [obelisknet-integrations](https://github.com/obeli-sk/obelisknet-integrations), including the Studio at
@@ -95,10 +139,10 @@ export DATABASE_URL=http://127.0.0.1:9198
 
 ```sh
 nix develop
-just browser   # One terminal.
-just serve     # Another.
+just integrations   # One terminal.
+just serve          # Another.
 curl 'http://127.0.0.1:9090/read?url=https://example.com/&debug=false'
-just e2e       # Both, with checks.
+just e2e            # Both, with checks.
 ```
 
 ## Updating the vendored crates

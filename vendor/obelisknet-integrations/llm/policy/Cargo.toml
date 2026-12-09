@@ -1,0 +1,13 @@
+[package]
+name = "obelisknet-llm-policy"
+description = "What the LLM integration forwards: request fields per API, API rules and the default model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+[dependencies]
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }

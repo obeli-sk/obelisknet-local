@@ -1,4 +1,5 @@
 //! The SQL integration: the cloud's Hrana service over a local SQLite file.
+use crate::{Files, Shutdown, stopped};
 use anyhow::{Context as _, Result};
 use obelisknet_sql::policy::{self, Integration};
 use obelisknet_sql::{Database, Options};
@@ -12,26 +13,25 @@ use std::{
 /// How often app.toml and the migrations are checked for changes.
 const RELOAD: Duration = Duration::from_secs(1);
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Clone)]
+#[group(id = "sql")]
 pub struct Args {
-    /// The app.toml with a `[cloud.integrations.<name>]` table of `type = "sql"`; its migrations
-    /// are applied at start and whenever they change.
-    #[arg(long, default_value = "app.toml")]
-    app: PathBuf,
-    /// Where the service listens, the cloud's `DATABASE_URL`.
-    #[arg(long, default_value = "127.0.0.1:9198")]
-    listen: SocketAddr,
+    /// Where the SQL service listens, the cloud's `DATABASE_URL`.
+    #[arg(long, env = "OBELISKNET_SQL_LISTEN", default_value = "127.0.0.1:9198")]
+    sql_listen: SocketAddr,
     /// The database file; defaults to where `obelisk cloud app db pull --sql` restores the app's.
-    #[arg(long)]
+    #[arg(long, env = "OBELISKNET_SQL_DB")]
     db: Option<PathBuf>,
     /// Caps the database size in pages of 4 KiB, as the cloud's plan does.
     #[arg(long)]
     max_page_count: Option<u64>,
 }
 
-pub async fn run(args: Args) -> Result<()> {
-    let app_text = std::fs::read_to_string(&args.app)
-        .with_context(|| format!("Cannot read {}", args.app.display()))?;
+/// Serves the database until `shutdown`, applying app.toml's migrations at start and whenever
+/// they change.
+pub async fn run(args: Args, files: Files, mut shutdown: Shutdown) -> Result<()> {
+    let app_text = std::fs::read_to_string(&files.app)
+        .with_context(|| format!("Cannot read {}", files.app.display()))?;
     let path = match &args.db {
         Some(path) => path.clone(),
         None => default_path(&app_text)?,
@@ -41,25 +41,26 @@ pub async fn run(args: Args) -> Result<()> {
     let db = Database::open(options, None)?;
     // Migrations come first, as in the cloud, where they run before Obelisk starts.
     let mut applied = None;
-    reload(&args.app, &db, &mut applied).await?;
-    let listener = tokio::net::TcpListener::bind(args.listen)
+    reload(&files.app, &db, &mut applied).await?;
+    let listener = tokio::net::TcpListener::bind(args.sql_listen)
         .await
-        .with_context(|| format!("Cannot listen on {}", args.listen))?;
+        .with_context(|| format!("Cannot listen on {}", args.sql_listen))?;
     tracing::info!(
         "Serving {} on http://{}, Studio at http://{}/studio/",
         path.display(),
-        args.listen,
-        args.listen
+        args.sql_listen,
+        args.sql_listen
     );
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut served = tokio::spawn(obelisknet_sql::serve(listener, db.clone()));
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Ok(()),
-            _ = terminate.recv() => return Ok(()),
+            () = stopped(&mut shutdown) => {
+                served.abort();
+                return Ok(());
+            }
             result = &mut served => return result?,
             () = tokio::time::sleep(RELOAD) => {
-                if let Err(err) = reload(&args.app, &db, &mut applied).await {
+                if let Err(err) = reload(&files.app, &db, &mut applied).await {
                     tracing::error!("{err:#}");
                 }
             }
