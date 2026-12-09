@@ -1,0 +1,27 @@
+[package]
+name = "obelisknet-sql"
+description = "Hrana over HTTP served from a SQLite file, with migrations and an embedded Studio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+[dependencies]
+obelisknet-sql-policy = { path = "../policy" }
+anyhow = "1"
+base64 = "0.22"
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rusqlite = { version = "0.41", features = ["bundled", "hooks", "column_decltype"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt", "time", "sync"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }

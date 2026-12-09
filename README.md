@@ -1,7 +1,7 @@
 # obelisknet-local
 
 Obelisk cloud integrations for a local `obelisk server run`, so an app that uses them runs
-unchanged on a laptop. Currently the `browser` integration.
+unchanged on a laptop: the `browser` and `sql` integrations.
 
 ## Browser
 
@@ -57,6 +57,24 @@ paths inside Lightpanda, since the proxy forwards TLS without decrypting it.
 The local memory limit checks Lightpanda's resident size. The cloud uses cgroups and fits
 session memory into `cloud.memory`.
 
+## SQL
+
+`obelisknet-local sql --app app.toml` serves the app's `[cloud.integrations.<name>]` table with
+`type = "sql"` on `http://127.0.0.1:9198`: Hrana over HTTP (`POST /v2/pipeline`), the protocol of
+libSQL clients, from a SQLite file. It is the cloud's service from
+[obelisknet-sql](https://github.com/obeli-sk/obelisknet-sql), including the Studio at
+`http://127.0.0.1:9198/studio/`. Batons are refused, so transactions are `batch` requests.
+
+The file defaults to `apps/<app_name>/sql/app.sqlite` in Obelisk's data directory
+(`~/.local/share/obelisk` on Linux), where `obelisk cloud app db pull --sql` restores the cloud's
+database; `--db` picks another. The migrations named by `migrations = { dir = "..." }` are applied
+at start and whenever app.toml or a migration file changes. An edited migration that was already
+applied is an error: delete the local file to start over.
+
+```sh
+export DATABASE_URL=http://127.0.0.1:9198
+```
+
 ## Example
 
 `example/` is an app whose activity reads page titles: its own page through a debug session and
@@ -70,7 +88,7 @@ curl 'http://127.0.0.1:9090/read?url=https://example.com/&debug=false'
 just e2e       # Both, with checks.
 ```
 
-## Updating obelisknet-lightpanda
+## Updating the vendored crates
 
 The crates are vendored from the `obelisknet-lightpanda` flake input, so one lock entry pins both
 the crates and the Lightpanda binary:
@@ -79,6 +97,9 @@ the crates and the Lightpanda binary:
 nix flake update obelisknet-lightpanda
 just vendor
 ```
+
+`scripts/update-sql.sh` vendors `obelisknet-sql` the same way, from its flake input or from a
+checkout passed as an argument.
 
 ## License
 
