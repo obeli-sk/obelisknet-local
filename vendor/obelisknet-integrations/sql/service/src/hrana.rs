@@ -1,6 +1,8 @@
 //! Hrana pipeline messages and their execution on one connection.
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::alphabet::STANDARD;
+use base64::engine::DecodePaddingMode;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use rusqlite::Connection;
 use rusqlite::fallible_iterator::FallibleIterator as _;
 use rusqlite::types::{Value as SqlValue, ValueRef};
@@ -18,6 +20,82 @@ pub struct PipelineResponse {
     pub baton: Option<String>,
     pub base_url: Option<String>,
     pub results: Vec<StreamResult>,
+}
+
+/// Body of `POST /v3/cursor`.
+#[derive(Deserialize)]
+pub struct CursorRequest {
+    pub baton: Option<String>,
+    pub batch: Batch,
+}
+
+/// First line of a cursor response; entries follow, one JSON object per line.
+#[derive(Serialize)]
+pub struct CursorResponse {
+    pub baton: Option<String>,
+    pub base_url: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CursorEntry {
+    StepBegin {
+        step: usize,
+        cols: Vec<Col>,
+    },
+    StepEnd {
+        affected_row_count: u64,
+        #[serde(with = "optional_integer")]
+        last_insert_rowid: Option<i64>,
+    },
+    StepError {
+        step: usize,
+        error: Error,
+    },
+    Row {
+        row: Vec<Value>,
+    },
+    Error {
+        error: Error,
+    },
+}
+
+/// Replays the result of a cursor's batch as cursor entries; skipped steps produce none.
+pub fn cursor_entries(result: StreamResult) -> Vec<CursorEntry> {
+    let result = match result {
+        StreamResult::Ok {
+            response: StreamResponse::Batch { result },
+        } => result,
+        StreamResult::Error { error } => return vec![CursorEntry::Error { error }],
+        StreamResult::Ok { .. } => {
+            return vec![CursorEntry::Error {
+                error: Error::new("Unexpected batch response", "INTERNAL"),
+            }];
+        }
+    };
+    let mut entries = Vec::new();
+    let steps = result.step_results.into_iter().zip(result.step_errors);
+    for (step, (stmt_result, error)) in steps.enumerate() {
+        if let Some(error) = error {
+            entries.push(CursorEntry::StepError { step, error });
+        } else if let Some(stmt_result) = stmt_result {
+            entries.push(CursorEntry::StepBegin {
+                step,
+                cols: stmt_result.cols,
+            });
+            entries.extend(
+                stmt_result
+                    .rows
+                    .into_iter()
+                    .map(|row| CursorEntry::Row { row }),
+            );
+            entries.push(CursorEntry::StepEnd {
+                affected_row_count: stmt_result.affected_row_count,
+                last_insert_rowid: stmt_result.last_insert_rowid,
+            });
+        }
+    }
+    entries
 }
 
 #[derive(Deserialize)]
@@ -41,6 +119,10 @@ pub enum StreamRequest {
     CloseSql {
         sql_id: i32,
     },
+    Describe {
+        sql: Option<String>,
+        sql_id: Option<i32>,
+    },
     GetAutocommit,
     #[serde(other)]
     Unsupported,
@@ -62,7 +144,21 @@ pub enum StreamResponse {
     Sequence,
     StoreSql,
     CloseSql,
+    Describe { result: DescribeResult },
     GetAutocommit { is_autocommit: bool },
+}
+
+#[derive(Serialize)]
+pub struct DescribeResult {
+    pub params: Vec<DescribeParam>,
+    pub cols: Vec<Col>,
+    pub is_explain: bool,
+    pub is_readonly: bool,
+}
+
+#[derive(Serialize)]
+pub struct DescribeParam {
+    pub name: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -224,6 +320,12 @@ pub struct Budget {
 
 const MAX_SQL_BYTES: usize = 1 << 20;
 
+/// Writes padded base64 and reads either form: the Rust libSQL client omits the padding.
+const BASE64: GeneralPurpose = GeneralPurpose::new(
+    &STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
 fn to_sql(value: &Value) -> Result<SqlValue, Error> {
     Ok(match value {
         Value::Null => SqlValue::Null,
@@ -310,6 +412,16 @@ fn resolve<'a>(
     }
 }
 
+fn columns(prepared: &rusqlite::Statement<'_>) -> Vec<Col> {
+    prepared
+        .columns()
+        .map(|col| Col {
+            name: Some(col.name().to_owned()),
+            decltype: col.decl_type().map(str::to_owned),
+        })
+        .collect()
+}
+
 pub fn execute(
     conn: &Connection,
     stmt: &Stmt,
@@ -343,13 +455,7 @@ pub fn execute(
         })?;
         prepared.raw_bind_parameter(index, to_sql(&arg.value)?)?;
     }
-    let cols: Vec<Col> = prepared
-        .columns()
-        .map(|col| Col {
-            name: Some(col.name().to_owned()),
-            decltype: col.decl_type().map(str::to_owned),
-        })
-        .collect();
+    let cols = columns(&prepared);
     let want_rows = stmt.want_rows.unwrap_or(true);
     let column_count = cols.len();
     let mut rows = Vec::new();
@@ -449,6 +555,22 @@ pub fn batch(
     Ok(results)
 }
 
+/// Prepares a statement without running it.
+pub fn describe(conn: &Connection, sql: &str) -> Result<DescribeResult, Error> {
+    check_sql(sql)?;
+    let prepared = conn.prepare(sql)?;
+    Ok(DescribeResult {
+        params: (1..=prepared.parameter_count())
+            .map(|index| DescribeParam {
+                name: prepared.parameter_name(index).map(str::to_owned),
+            })
+            .collect(),
+        cols: columns(&prepared),
+        is_explain: prepared.is_explain() != 0,
+        is_readonly: prepared.readonly(),
+    })
+}
+
 pub fn sequence(conn: &Connection, sql: &str, budget: &mut Budget) -> Result<(), Error> {
     if sql.len() > MAX_SQL_BYTES {
         return Err(Error::new("SQL text is too long", "SQL_TOO_LONG"));
@@ -497,6 +619,9 @@ pub fn run(
                 stored.remove(sql_id);
                 Ok(StreamResponse::CloseSql)
             }
+            StreamRequest::Describe { sql, sql_id } => resolve(sql.as_deref(), *sql_id, &stored)
+                .and_then(|sql| describe(conn, sql))
+                .map(|result| StreamResponse::Describe { result }),
             StreamRequest::GetAutocommit => Ok(StreamResponse::GetAutocommit {
                 is_autocommit: conn.is_autocommit(),
             }),
@@ -527,6 +652,7 @@ pub fn read_only(conn: &Connection, requests: &[StreamRequest]) -> bool {
         }
         StreamRequest::Close
         | StreamRequest::CloseSql { .. }
+        | StreamRequest::Describe { .. }
         | StreamRequest::GetAutocommit
         | StreamRequest::Unsupported => true,
         StreamRequest::Execute { stmt } => readonly(stmt, &stored),

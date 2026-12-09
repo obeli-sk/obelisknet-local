@@ -60,8 +60,8 @@ session memory into `cloud.memory`.
 ## SQL
 
 `obelisknet-local sql --app app.toml` serves the app's `[cloud.integrations.<name>]` table with
-`type = "sql"` on `http://127.0.0.1:9198`: Hrana over HTTP (`POST /v2/pipeline`), the protocol of
-libSQL clients, from a SQLite file. It is the cloud's service from
+`type = "sql"` on `http://127.0.0.1:9198`: Hrana over HTTP with JSON (v2 `POST /v2/pipeline` and
+v3 `POST /v3/pipeline` and `/v3/cursor`), the protocol of libSQL clients, from a SQLite file. It is the cloud's service from
 [obelisknet-integrations](https://github.com/obeli-sk/obelisknet-integrations), including the Studio at
 `http://127.0.0.1:9198/studio/`. Batons are refused, so transactions are `batch` requests.
 

@@ -64,6 +64,30 @@ impl Server {
     }
 }
 
+impl Server {
+    /// Posts to `/v3/cursor` and returns the status and the response lines.
+    async fn cursor(&self, batch: Value, read: bool) -> (u16, Vec<Value>) {
+        let mut request = reqwest::Client::new()
+            .post(format!("{}/v3/cursor", self.url))
+            .json(&json!({"baton": null, "batch": batch}));
+        if read {
+            request = request.header(ACCESS_HEADER, "read");
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap();
+        let lines = if status == 200 {
+            assert!(body.ends_with('\n'), "{body}");
+            body.lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        } else {
+            vec![serde_json::from_str(&body).unwrap()]
+        };
+        (status, lines)
+    }
+}
+
 fn text(value: &str) -> Value {
     json!({"type": "text", "value": value})
 }
@@ -297,4 +321,128 @@ async fn migrations_apply_once_and_accept_newer_history() {
     assert_eq!(tables["response"]["result"]["rows"][0][0]["type"], "null");
     let names = server.execute("SELECT name FROM users").await;
     assert_eq!(names["type"], "ok", "{names}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v3_pipeline_and_cursor() {
+    let server = server(|_| {}).await;
+    let client = reqwest::Client::new();
+    let probe = client
+        .get(format!("{}/v3", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe.status().as_u16(), 200);
+    let response = client
+        .post(format!("{}/v3/pipeline", server.url))
+        .json(&json!({"baton": null, "requests": [
+            {"type": "execute", "stmt": {"sql": "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)"}},
+            {"type": "get_autocommit"},
+        ]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["results"][1]["response"],
+        json!({"type": "get_autocommit", "is_autocommit": true})
+    );
+
+    let (status, lines) = server
+        .cursor(
+            json!({"steps": [
+                {"stmt": {"sql": "BEGIN"}},
+                {"stmt": {"sql": "INSERT INTO t(name) VALUES (?), (?)", "args": [text("a"), text("b")]},
+                 "condition": {"type": "ok", "step": 0}},
+                {"stmt": {"sql": "INSERT INTO missing VALUES (1)"}},
+                {"stmt": {"sql": "SELECT name FROM t ORDER BY id"}},
+                {"stmt": {"sql": "ROLLBACK"}, "condition": {"type": "error", "step": 1}},
+                {"stmt": {"sql": "COMMIT"}, "condition": {"type": "not", "cond": {"type": "is_autocommit"}}},
+            ]}),
+            false,
+        )
+        .await;
+    assert_eq!(status, 200, "{lines:?}");
+    let types: Vec<_> = lines[1..]
+        .iter()
+        .map(|line| {
+            let kind = line["type"].as_str().unwrap();
+            match line["step"].as_u64() {
+                Some(step) => format!("{kind}:{step}"),
+                None => kind.to_owned(),
+            }
+        })
+        .collect();
+    assert_eq!(lines[0], json!({"baton": null, "base_url": null}));
+    // The skipped ROLLBACK (step 4) has no entries.
+    assert_eq!(
+        types,
+        [
+            "step_begin:0",
+            "step_end",
+            "step_begin:1",
+            "step_end",
+            "step_error:2",
+            "step_begin:3",
+            "row",
+            "row",
+            "step_end",
+            "step_begin:5",
+            "step_end",
+        ]
+    );
+    assert_eq!(lines[4]["affected_row_count"], 2);
+    assert_eq!(lines[4]["last_insert_rowid"], "2");
+    assert_eq!(
+        lines[6]["cols"],
+        json!([{"name": "name", "decltype": "TEXT"}])
+    );
+    assert_eq!(lines[7]["row"], json!([text("a")]));
+    assert_eq!(
+        server.execute("SELECT count(*) FROM t").await["response"]["result"]["rows"][0][0]["value"],
+        "2"
+    );
+
+    // `describe` prepares without running; blobs may omit base64 padding.
+    let syncs = server.syncs.0.load(Ordering::SeqCst);
+    let (status, body) = server
+        .pipeline(json!({"requests": [
+            {"type": "describe", "sql": "INSERT INTO t(name) VALUES (:name) RETURNING id"},
+            {"type": "execute", "stmt": {"sql": "SELECT length(?)", "args": [{"type": "blob", "base64": "AAE"}]}},
+        ]}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["results"][0]["response"]["result"],
+        json!({
+            "params": [{"name": ":name"}],
+            "cols": [{"name": "id", "decltype": "INTEGER"}],
+            "is_explain": false,
+            "is_readonly": false,
+        })
+    );
+    assert_eq!(
+        body["results"][1]["response"]["result"]["rows"][0][0]["value"],
+        "2"
+    );
+    assert_eq!(
+        server.syncs.0.load(Ordering::SeqCst),
+        syncs,
+        "describe ran nothing"
+    );
+
+    // Read access applies to cursors too.
+    let (status, lines) = server
+        .cursor(json!({"steps": [{"stmt": {"sql": "DELETE FROM t"}}]}), true)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(lines[1]["type"], "step_error", "{lines:?}");
+
+    // A batch that leaves a transaction open fails like a pipeline does.
+    let (status, lines) = server
+        .cursor(json!({"steps": [{"stmt": {"sql": "BEGIN"}}]}), false)
+        .await;
+    assert_eq!(status, 400);
+    assert!(lines[0]["message"].as_str().unwrap().contains("batch"));
 }

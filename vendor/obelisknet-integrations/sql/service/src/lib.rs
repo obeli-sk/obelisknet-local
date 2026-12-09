@@ -1,5 +1,5 @@
-//! Hrana over HTTP (`POST /v2/pipeline`, no batons) served from one SQLite file, with
-//! refinery-compatible migrations and the Studio at `/studio/`.
+//! Hrana over HTTP (`/v2/pipeline`, `/v3/pipeline` and `/v3/cursor` with JSON, no batons) served
+//! from one SQLite file, with refinery-compatible migrations and the Studio at `/studio/`.
 mod db;
 pub mod hrana;
 
@@ -13,6 +13,7 @@ use hyper::body::Incoming;
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue, LOCATION};
 use hyper::{Method, Request, Response, StatusCode};
 use obelisknet_sql_policy::Migration;
+use serde::de::DeserializeOwned;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -59,6 +60,38 @@ fn error(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
     )
 }
 
+async fn read_json<T: DeserializeOwned>(
+    request: Request<Incoming>,
+) -> Result<T, Response<Full<Bytes>>> {
+    let body = Limited::new(request.into_body(), MAX_REQUEST_BYTES)
+        .collect()
+        .await
+        .map_err(|_| error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"))?
+        .to_bytes();
+    serde_json::from_slice(&body)
+        .map_err(|err| error(StatusCode::BAD_REQUEST, &format!("Invalid request: {err}")))
+}
+
+fn pipeline_error(err: &PipelineError) -> Response<Full<Bytes>> {
+    error(
+        StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        &err.message,
+    )
+}
+
+/// Tells the Studio whether to offer edits.
+fn with_access(mut response: Response<Full<Bytes>>, access: Access) -> Response<Full<Bytes>> {
+    let granted = if access == Access::Read {
+        "read"
+    } else {
+        "write"
+    };
+    response
+        .headers_mut()
+        .insert(ACCESS_HEADER, HeaderValue::from_static(granted));
+    response
+}
+
 /// Answers one HTTP request.
 pub async fn handle(db: &Arc<Database>, request: Request<Incoming>) -> Response<Full<Bytes>> {
     let access = match request.headers().get(ACCESS_HEADER) {
@@ -67,45 +100,57 @@ pub async fn handle(db: &Arc<Database>, request: Request<Incoming>) -> Response<
     };
     let path = request.uri().path().to_owned();
     match (request.method(), path.as_str()) {
-        (&Method::POST, "/v2/pipeline") => {
-            let body = match Limited::new(request.into_body(), MAX_REQUEST_BYTES)
-                .collect()
-                .await
-            {
-                Ok(body) => body.to_bytes(),
-                Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"),
-            };
-            let pipeline = match serde_json::from_slice(&body) {
+        (&Method::POST, "/v2/pipeline" | "/v3/pipeline") => {
+            let pipeline = match read_json(request).await {
                 Ok(pipeline) => pipeline,
-                Err(err) => {
-                    return error(StatusCode::BAD_REQUEST, &format!("Invalid request: {err}"));
-                }
+                Err(response) => return response,
             };
             match db.pipeline(pipeline, access).await {
-                Ok(result) => {
-                    let mut response = response(
+                Ok(result) => with_access(
+                    response(
                         StatusCode::OK,
                         "application/json",
                         serde_json::to_vec(&result).expect("serializable"),
-                    );
-                    // Tells the Studio whether to offer edits.
-                    let granted = if access == Access::Read {
-                        "read"
-                    } else {
-                        "write"
-                    };
-                    response
-                        .headers_mut()
-                        .insert(ACCESS_HEADER, HeaderValue::from_static(granted));
-                    response
-                }
-                Err(err) => error(
-                    StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                    &err.message,
+                    ),
+                    access,
                 ),
+                Err(err) => pipeline_error(&err),
             }
         }
-        (&Method::GET, "/v2" | "/health") => response(StatusCode::OK, "text/plain", ""),
+        // The batch runs to completion before the entries are written: requests are short.
+        (&Method::POST, "/v3/cursor") => {
+            let cursor: hrana::CursorRequest = match read_json(request).await {
+                Ok(cursor) => cursor,
+                Err(response) => return response,
+            };
+            let pipeline = hrana::PipelineRequest {
+                baton: cursor.baton,
+                requests: vec![hrana::StreamRequest::Batch {
+                    batch: cursor.batch,
+                }],
+            };
+            match db.pipeline(pipeline, access).await {
+                Ok(result) => {
+                    let header = hrana::CursorResponse {
+                        baton: None,
+                        base_url: None,
+                    };
+                    let mut body = serde_json::to_vec(&header).expect("serializable");
+                    body.push(b'\n');
+                    let entries = result.results.into_iter().flat_map(hrana::cursor_entries);
+                    for entry in entries {
+                        serde_json::to_writer(&mut body, &entry).expect("serializable");
+                        body.push(b'\n');
+                    }
+                    with_access(
+                        response(StatusCode::OK, "application/x-ndjson", body),
+                        access,
+                    )
+                }
+                Err(err) => pipeline_error(&err),
+            }
+        }
+        (&Method::GET, "/v2" | "/v3" | "/health") => response(StatusCode::OK, "text/plain", ""),
         (&Method::GET, "/version") => response(
             StatusCode::OK,
             "text/plain",
