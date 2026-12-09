@@ -477,7 +477,7 @@ impl State {
                 }
             ));
         }
-        let id = format!("{}{}", uuid()?.replace('-', ""), uuid()?.replace('-', ""));
+        let id = session_id()?;
         if !self.reserve(&id) {
             bail!(Refused(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -591,11 +591,12 @@ struct Opened<'a> {
     verbose_console: bool,
 }
 
-fn uuid() -> Result<String> {
-    Ok(std::fs::read_to_string("/proc/sys/kernel/random/uuid")
-        .context("Cannot generate a session ID")?
-        .trim()
-        .to_owned())
+/// 256 random bits as 64 hex digits.
+fn session_id() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|err| anyhow::anyhow!("Cannot generate a session ID: {err}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// Connects once the browser listens, within [`STARTUP`].
