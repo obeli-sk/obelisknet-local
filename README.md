@@ -25,7 +25,7 @@ requests, as the cloud's generated server.toml does:
 origins = ["http://127.0.0.1:9195"]
 ```
 
-`OBELISKNET_BROWSER_LISTEN`, `OBELISKNET_LLM_LISTEN` and `OBELISKNET_SQL_LISTEN` (or the matching
+`OBELISKNET_LOCAL_BROWSER_LISTEN`, `OBELISKNET_LOCAL_LLM_LISTEN` and `OBELISKNET_LOCAL_SQL_LISTEN` (or the matching
 flags) move an integration, e.g. for parallel test suites; its `env` variable then has to follow.
 app.toml and server.toml are re-read when they change; adding or removing an integration needs a
 restart. `github` and `email` are not served locally. `--help` lists each integration's options.
@@ -78,7 +78,7 @@ Each session's Lightpanda starts with a clean environment in a sandbox:
   directory and cannot read the user's home directory. The proxy port is not authenticated, so
   other local processes could also send requests through it, under the same rules.
 
-Where neither sandbox can run, pass `--unsandboxed` or set `OBELISKNET_BROWSER_UNSANDBOXED=true`.
+Where neither sandbox can run, pass `--unsandboxed` or set `OBELISKNET_LOCAL_BROWSER_UNSANDBOXED=true`.
 Lightpanda then runs directly, still with a clean environment and its session's proxy on a loopback
 port. Lightpanda has no sandbox of its own, so a compromised browser could connect around the
 proxy, ignoring `allowed_host`, and read anything your user can. Ubuntu 24.04 and later restrict
@@ -95,22 +95,22 @@ session memory into `cloud.memory`.
 
 ## LLM
 
-The `llm` integration forwards to the endpoint in `--llm-base-url` or `OBELISKNET_LLM_BASE_URL`,
+The `llm` integration forwards to the endpoint in `--llm-base-url` or `OBELISKNET_LOCAL_LLM_BASE_URL`,
 as the cloud's gateway does for a custom LLM connection: `GET /v1/models`, `POST
 /v1/chat/completions`, `/v1/responses` and `/v1/messages` go to the same paths under the base URL,
 which includes its version path. The app's own `Authorization` header is replaced by
-`OBELISKNET_LLM_API_KEY` when set. As in the cloud, requests with fields outside the gateway's
-allowlist are refused, and `OBELISKNET_LLM_DEFAULT_MODEL` stands in for the model `default`
+`OBELISKNET_LOCAL_LLM_API_KEY` when set. As in the cloud, requests with fields outside the gateway's
+allowlist are refused, and `OBELISKNET_LOCAL_LLM_DEFAULT_MODEL` stands in for the model `default`
 and is listed first in `/v1/models`. Each listed model gets `obelisk_apis`, the APIs that suit it,
-from the cloud's default API rules; `OBELISKNET_LLM_API_RULES` replaces them with a JSON list such as
+from the cloud's default API rules; `OBELISKNET_LOCAL_LLM_API_RULES` replaces them with a JSON list such as
 `[{"api":"openai_chat","pattern":".*"}]`, as a connection's API rules do in the cloud. The rules and
 allowlist come from `obelisknet-llm-policy`, the gateway's own crate.
 Unlike the cloud, the base URL may be plain HTTP, for endpoints on this machine. Without a base URL
 the integration still starts, so apps that never call the LLM run, and answers 503.
 
 ```sh
-export OBELISKNET_LLM_BASE_URL=https://openrouter.ai/api/v1   # Or Ollama, vLLM, ...
-export OBELISKNET_LLM_API_KEY=...
+export OBELISKNET_LOCAL_LLM_BASE_URL=https://openrouter.ai/api/v1   # Or Ollama, vLLM, ...
+export OBELISKNET_LOCAL_LLM_API_KEY=...
 export LLM_BASE_URL=http://127.0.0.1:9190/v1                  # For the local Obelisk.
 ```
 

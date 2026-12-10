@@ -7,7 +7,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     obelisk = {
-      url = "github:obeli-sk/obelisk/v0.43.0-rc.23";
+      url = "github:obeli-sk/obelisk/v0.43.0-rc.24";
       inputs = {
         nixpkgs.follows = "nixpkgs";
         flake-utils.follows = "flake-utils";
@@ -47,8 +47,8 @@
           LIGHTPANDA = "${lightpanda}/bin/lightpanda";
           LIGHTPANDA_CA_CERT = caBundle;
         } // pkgs.lib.optionalAttrs isLinux {
-          OBELISKNET_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
-          OBELISKNET_BROWSER_CLOSURE = "${browserRuntime}/store-paths";
+          OBELISKNET_LOCAL_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
+          OBELISKNET_LOCAL_BROWSER_CLOSURE = "${browserRuntime}/store-paths";
         };
         local = rustPlatform.buildRustPackage {
           pname = "obelisknet-local";
