@@ -942,9 +942,12 @@ impl Page {
                 if let Some(error) = result["errorText"].as_str().filter(|e| !e.is_empty()) {
                     bail!("Navigation failed: {error}");
                 }
+                // A URL that differs only by its fragment stays in the document: no loader, no load.
+                let Some(loader) = result["loaderId"].as_str() else {
+                    return Ok(None);
+                };
                 self.injected = None;
-                self.wait_for_load(result["loaderId"].as_str(), deadline)
-                    .await?;
+                self.wait_for_load(Some(loader), deadline).await?;
                 Ok(None)
             }
             Step::Click { locator, .. } => {

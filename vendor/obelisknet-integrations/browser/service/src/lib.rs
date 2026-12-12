@@ -1325,6 +1325,9 @@ setTimeout(() => document.forms[0].submit(), 200);
             id,
             json!([
                     {"op": "goto", "url": format!("http://localhost:{port}/")},
+                    // Same document: no load event.
+                    {"op": "goto", "url": format!("http://localhost:{port}/#form"), "timeout_ms": 5000},
+                    {"op": "evaluate", "expression": "location.hash"},
                     {"op": "text", "locator": {"role": "heading"}},
                     {"op": "fill", "locator": {"label": "User"}, "value": "alice"},
                     {"op": "fill", "locator": {"placeholder": "Password"}, "value": "hun&ter 22",
@@ -1342,18 +1345,19 @@ setTimeout(() => document.forms[0].submit(), 200);
         eprintln!("{batch:#}");
         let results = batch["results"].as_array().unwrap();
         assert!(results.iter().all(|result| result["error"].is_null()));
-        assert_eq!(results[1]["value"], "Sign in");
-        assert_eq!(results[4]["value"], json!(["g"]));
+        assert_eq!(results[2]["value"], "#form");
+        assert_eq!(results[3]["value"], "Sign in");
+        assert_eq!(results[6]["value"], json!(["g"]));
         // The hidden button is not counted.
-        assert_eq!(results[6]["value"], 1);
+        assert_eq!(results[8]["value"], 1);
         // The submitted password is redacted in its form-encoded shape.
-        let query = results[9]["value"].as_str().unwrap();
+        let query = results[11]["value"].as_str().unwrap();
         assert!(
             query.contains("user=alice&pass=[REDACTED]&color=g&keep=yes"),
             "{query}"
         );
         assert!(batch["url"].as_str().unwrap().contains("pass=[REDACTED]&"));
-        assert_eq!(results[10]["value"], DEFAULT_USER_AGENT);
+        assert_eq!(results[12]["value"], DEFAULT_USER_AGENT);
         assert_eq!(batch["title"], "Done");
         assert_eq!(
             sibling.get(&session_url).send().await.unwrap().status(),
