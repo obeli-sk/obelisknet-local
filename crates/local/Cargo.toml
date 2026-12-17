@@ -15,8 +15,8 @@ obelisknet-llm-policy = { path = "../../vendor/obelisknet-integrations/llm/polic
 obelisknet-sql = { path = "../../vendor/obelisknet-integrations/sql/service" }
 directories = "6"
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 serde = { version = "1", features = ["derive"] }
 webpki-roots = "1"
 anyhow = "1"
